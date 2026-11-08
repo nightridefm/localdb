@@ -1,6 +1,6 @@
 # Benchmarks
 
-Three harnesses, each with a deliberately narrow scope. Numbers vary with
+Two harnesses, each with a deliberately narrow scope. Numbers vary with
 hardware; treat the shapes of the results (scaling, ratios, zero-counts)
 as the signal, not the absolute values.
 
@@ -12,8 +12,7 @@ reactive delivery latency (commit notice to subscriber callback). Uses
 the real engine, VFS, fence, and `ReadService`.
 
 ```
-pnpm build:bench
-pnpm harness
+pnpm harness   # builds the bundles, then serves
 # open http://127.0.0.1:8077/bench/concurrency.html?readers=4&seed=100000
 ```
 
@@ -44,28 +43,15 @@ fence mode. The run also measures `data_version` detection lag per
 reader, which is the soundness limit of seqlock validation.
 
 **Scope note:** the bench writer inserts through its own prepared
-statements. It does not exercise the sync path (ingest coercion, bulk
-hydration, partial updates, tags, coalescing, cursor persistence,
-deferred indexes, FTS). For the real writer worker, use `smoke/`.
-
-## Ingest (node)
-
-A/B for the set-based hydration path: identical wire messages applied
-through the real applier, once forced down the per-row bind path and once
-through the `json_each` bulk path. Asserts the two paths produce
-byte-identical tables.
-
-```
-pnpm bench:ingest          # INGEST_N=500000 to change the size
-```
+statements. It does not exercise the sync path (the transport, its
+`run` window, FTS maintenance). For the real writer worker, use `smoke/`.
 
 ## Type fidelity (node)
 
-What typed ingest and delivery cost over the plain path: column-aware
-normalization throughput, applier ingest with and without model metadata,
-and the delivery wrapper (`embedExpr` CASE guards, `rowJson` aggregates)
-against plain `json_object` embeds.
+What typed delivery costs over the plain path: the delivery wrapper
+(`embedExpr` CASE guards, `rowJson` aggregates) against plain
+`json_object` embeds, over rows in their stored form.
 
 ```
-pnpm bench:types
+pnpm bench   # node bench/type-fidelity-bench.mjs
 ```

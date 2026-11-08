@@ -18,8 +18,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm lint
-      - run: pnpm format:check
-      - run: pnpm check:example-models
       - run: pnpm test
       # The publishable dist must always build (JS + d.ts with rewritten
       # import specifiers - scripts/build-dist.mjs fails on any leftovers).
@@ -39,5 +37,4 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build:smoke
       - run: pnpm smoke

@@ -2,9 +2,9 @@
 // Source: schema.prisma (4 models, 0 skipped for lacking a primary key).
 //
 // DDL policy: primary keys NOT NULL, everything else nullable - the local
-// DB is a disposable sync cache and shapes may sync column subsets.
-// DateTime columns are typed string: timestamps are ISO-8601 TEXT at
-// ingest and results cross the worker boundary as JSON.
+// DB is a disposable sync cache and a sync may carry column subsets.
+// DateTime columns are typed string: timestamps are stored as ISO-8601
+// TEXT and results cross the worker boundary as JSON.
 
 /* eslint-disable */
 /* oxlint-disable */
@@ -58,7 +58,6 @@ export const models = {
     table: "artist",
     primaryKey: ["id"],
     columns: ["id","slug","name","bio","is_verified","has_avatar","links","created_at","updated_at"],
-    dateColumns: ["created_at","updated_at"],
     boolColumns: ["is_verified","has_avatar"],
     jsonColumns: ["links"],
     listColumns: [],
@@ -68,7 +67,6 @@ export const models = {
     table: "track",
     primaryKey: ["id"],
     columns: ["id","artist_id","title","duration","lufs","track_number","beats","created_at"],
-    dateColumns: ["created_at"],
     boolColumns: [],
     jsonColumns: [],
     listColumns: ["beats"],
@@ -78,7 +76,6 @@ export const models = {
     table: "playlist",
     primaryKey: ["id"],
     columns: ["id","slug","name","is_active","show_on_home","weight","created_at"],
-    dateColumns: ["created_at"],
     boolColumns: ["is_active","show_on_home"],
     jsonColumns: [],
     listColumns: [],
@@ -88,7 +85,6 @@ export const models = {
     table: "playlist_track",
     primaryKey: ["id"],
     columns: ["id","playlist_id","track_id","position"],
-    dateColumns: [],
     boolColumns: [],
     jsonColumns: [],
     listColumns: [],
@@ -96,4 +92,4 @@ export const models = {
   },
 } satisfies Record<ModelName, ModelMeta>;
 
-export const { rowJson, ddlFor, shapeColumns } = bindModels(models);
+export const { rowJson, ddlFor } = bindModels(models);
