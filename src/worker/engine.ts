@@ -59,7 +59,7 @@ export type Sqlite3Stmt = {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Sqlite3Module = any
 
-let sqlite3: Sqlite3Module = null
+let sqlite3Loading: Promise<Sqlite3Module> | null = null
 
 /**
  * Result-column names that are JSON-typed (JSON columns and scalar lists,
@@ -163,17 +163,34 @@ export function quoteQualified(name: string): string {
 	return i < 0 ? q(name) : `${q(name.slice(0, i))}.${q(name.slice(i + 1))}`
 }
 
-async function ensureModule(): Promise<Sqlite3Module> {
-	if (!sqlite3) {
-		const { default: init } = await import('@sqlite.org/sqlite-wasm')
-		// Upstream .d.ts types the initializer as zero-arg; it accepts an
-		// Emscripten module config at runtime.
-		sqlite3 = await (init as unknown as (opts?: object) => Promise<Sqlite3Module>)({
-			print: () => {},
-			printErr: () => {},
-		})
-	}
-	return sqlite3
+async function loadModule(): Promise<Sqlite3Module> {
+	// sqlite-wasm installs its own "opfs" and "opfs-wl" VFSes in every worker
+	// that loads it, each one starting an async-proxy helper worker. Every
+	// database here opens through opfs-modes or SAHPool, so those helpers
+	// would sit idle. The bootstrap reads this global once, then deletes it.
+	Object.assign(globalThis, {
+		sqlite3ApiConfig: { disable: { vfs: { opfs: true, 'opfs-wl': true } } },
+	})
+	const { default: init } = await import('@sqlite.org/sqlite-wasm')
+	// Upstream .d.ts types the initializer as zero-arg; it accepts an
+	// Emscripten module config at runtime.
+	return (init as unknown as (opts?: object) => Promise<Sqlite3Module>)({
+		print: () => {},
+		printErr: () => {},
+	})
+}
+
+/**
+ * One module per worker. A caller arriving mid-load joins that load: a
+ * second bootstrap would run after the first consumed sqlite3ApiConfig. A
+ * failed load is forgotten so the next caller retries.
+ */
+function ensureModule(): Promise<Sqlite3Module> {
+	sqlite3Loading ??= loadModule().catch((e: unknown) => {
+		sqlite3Loading = null
+		throw e
+	})
+	return sqlite3Loading
 }
 
 // 'multi'  - readwrite-unsafe handles held persistently (Chromium).

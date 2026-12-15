@@ -1,6 +1,6 @@
 {
 	"name": "@nightride/localdb",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"description": "Reactive local-first SQLite for the browser: a pluggable sync transport writes into an OPFS-backed sqlite-wasm database, with worker read pools, live queries, and multi-tab support",
 	"keywords": [
 		"live-queries",
