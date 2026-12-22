@@ -18,6 +18,8 @@
 import type { SyncTransport, TransportContext, TransportDb } from '../src/sync/transport.ts'
 
 export const SMOKE_UPSTREAM = 'ldb-smoke-upstream'
+/** Carries the worker name of each writer that instantiates sqlite-wasm. */
+export const SMOKE_WASM = 'ldb-smoke-wasm'
 
 type Row = Record<string, string | number>
 type Change = { table: string; row: Row }

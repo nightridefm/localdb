@@ -19,6 +19,10 @@
 // the ATTACHED file refreshes a live query - and that 'single' mode fails
 // those queries closed while leaving single-db queries working.
 //
+// 'multi' and 'baton' also run a multi-tab scenario (runTabs): only the
+// leader's writer loads SQLite, failover, mixed schema versions, tabs
+// booting at once, and a leader that never answers.
+//
 // Usage: node harness/run-smoke.mjs [multi baton single]   (default: all)
 // Env:   CHROME_BIN (browser binary), SMOKE_PORT, SMOKE_CDP_PORT
 //
@@ -279,6 +283,98 @@ async function runAttach(mode, page) {
 	)
 }
 
+/**
+ * Several tabs on one database (smoke/index.html, one page per tab). Only
+ * the leader's writer may load SQLite; a standby loads it when it takes
+ * over, or when the leader cannot confirm its schema.
+ */
+async function runTabs(mode) {
+	const base = `http://127.0.0.1:${PORT}/smoke/?mode=${mode}`
+	const pages = new Set()
+	const open = async (name, db, v = 1) => {
+		const page = await openPage(`${base}&tab=${name}&db=${db}-${mode}.db&v=${v}`)
+		const events = async () =>
+			JSON.parse((await page.evaluate('JSON.stringify(window.__events || [])')) || '[]')
+		const tab = {
+			name,
+			evaluate: page.evaluate,
+			has: async (k, ...rest) =>
+				(await events()).some(
+					(e) => e[0] === k && rest.every((r, i) => e[e.length - rest.length + i] === r)
+				),
+			sees: (what, ...ev) => waitFor(() => tab.has(...ev), `tab ${name}: ${what}`, STEP_TIMEOUT_MS),
+			close: async () => {
+				pages.delete(tab)
+				await page.close()
+			},
+		}
+		pages.add(tab)
+		return tab
+	}
+	const noWasm = async (tab, when) => {
+		if (await tab.has('writer-wasm')) throw new Error(`tab ${tab.name} loaded SQLite ${when}`)
+	}
+	const ready = async (tab, count) => {
+		await tab.sees(`connMode '${mode}'`, 'mode', mode)
+		await tab.sees('sync live', 'status', 'live')
+		await tab.sees(`count=${count}`, 'count', count)
+	}
+	try {
+		const a = await open('a', 'tabs')
+		await ready(a, 50)
+		await a.sees('leader loads SQLite', 'writer-wasm')
+		const b = await open('b', 'tabs')
+		await ready(b, 50)
+		const c = await open('c', 'tabs')
+		await ready(c, 50)
+		await a.evaluate(`window.__upstream('insert')`)
+		await b.sees('commit from the leader', 'count', 51)
+		await c.sees('commit from the leader', 'count', 51)
+		await sleep(3500) // past the standby's own-open timeout
+		await noWasm(b, 'as a standby')
+		await noWasm(c, 'as a standby')
+
+		// Failover: the lock queue is fair, so b takes over and c stays idle.
+		await a.close()
+		await b.sees('loads SQLite on failover', 'writer-wasm')
+		await b.evaluate(`window.__upstream('insert')`)
+		await b.sees('syncs after failover', 'count', 52)
+		await c.sees('commit from the new leader', 'count', 52)
+		await noWasm(c, 'though b took over')
+
+		// Another schema version opens (and wipes) by itself; the leader's next
+		// catch-up refills it. Then a tab on the leader's own version must not
+		// be told its schema is in place: the database holds the other one.
+		const d = await open('d', 'tabs', 2)
+		await d.sees('opens for its own schema version', 'writer-wasm')
+		await d.sees('boots', 'mode', mode)
+		await d.evaluate(`window.__upstream('insert')`)
+		await d.sees('refilled after the wipe', 'count', 53)
+		const e = await open('e', 'tabs')
+		await e.sees('opens over the other version', 'writer-wasm')
+		await e.sees('boots', 'mode', mode)
+		for (const t of [b, c, d, e]) await t.close()
+
+		// Panes of one window boot at once: still a single SQLite writer.
+		const panes = await Promise.all(['p1', 'p2', 'p3', 'p4'].map((n) => open(n, 'panes')))
+		for (const p of panes) await ready(p, 50)
+		await sleep(3500)
+		const loaded = []
+		for (const p of panes) if (await p.has('writer-wasm')) loaded.push(p.name)
+		if (loaded.length !== 1) throw new Error(`concurrent boot: SQLite in [${loaded}], want one`)
+
+		// A lock holder that never answers: the tab opens by itself.
+		await panes[0].evaluate(
+			`void navigator.locks.request('ldb:writer:mute-${mode}.db', () => new Promise(() => {}))`
+		)
+		const m = await open('m', 'mute')
+		await m.sees('boots without an answer', 'mode', mode)
+		await m.sees('serves reads', 'count', 0)
+	} finally {
+		for (const p of pages) await p.close()
+	}
+}
+
 const bin = chromeBin()
 let server = null
 let chrome = null
@@ -349,6 +445,16 @@ try {
 			}
 			await page.close()
 			await sleep(200)
+		}
+		// 'single' holds the file exclusively: no second tab.
+		if (mode === 'single') continue
+		const t0 = Date.now()
+		try {
+			await runTabs(mode)
+			console.log(`SMOKE PASS [${mode}/tabs] (${((Date.now() - t0) / 1000).toFixed(1)}s)`)
+		} catch (err) {
+			failed = true
+			console.error(`SMOKE FAIL [${mode}/tabs]: ${err.message}`)
 		}
 	}
 } finally {

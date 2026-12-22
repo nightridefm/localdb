@@ -24,7 +24,14 @@ import {
 	type SyncTransport,
 	type TransportDb,
 } from '../sync/transport.ts'
-import { openEngine, resolveConnMode, warmModule, type Engine, type Sqlite3Stmt } from './engine.ts'
+import {
+	openEngine,
+	resolveConnMode,
+	warmModule,
+	type ConnMode,
+	type Engine,
+	type Sqlite3Stmt,
+} from './engine.ts'
 import { withWriteFence } from './fence.ts'
 import { ReadService } from './read-service.ts'
 import { opfsAvailable } from './vfs.ts'
@@ -303,6 +310,216 @@ function postStatus(status: SyncStatus): void {
 	}
 }
 
+// ── Boot: who opens the database ────────────────────────────────────────────
+// The leader opens it, because it writes. A standby only relays status, so
+// it loads no SQLite: it tells its client the tables exist (its readers can
+// open the file) once the leader confirms the stored schema is this tab's
+// own. Without that confirmation (another app version, a leader that does
+// not answer) it opens the database and applies its schema itself, which is
+// always correct and only costs the memory.
+type Ask = { ask: string; schemaVersion: number; schemaSql: string }
+type Answer = { to: string; status: SyncStatus; schemaReady: boolean }
+
+/** How long a standby waits for the leader before opening by itself. */
+const ANSWER_TIMEOUT_MS = 3000
+/** Pause before a standby that failed to take over tries again. */
+const LEASE_RETRY_MS = 5000
+
+let connMode: ConnMode = 'single'
+/** The open in flight or done, shared by every caller; resolves to `wiped`. */
+let opening: Promise<boolean> | null = null
+let booted = false // 'ready' was posted
+let bootFailed = false // terminal: 'unsupported' was posted
+let hasLease = false
+
+/** Open the engine and apply the schema. Resolves to whether it wiped. */
+async function openDb(config: WriterInit): Promise<boolean> {
+	// Load the wasm module first: the exclusive fence blocks every tab's
+	// reads and commits, so it must not span a fetch and compile.
+	await warmModule()
+	try {
+		// The open reads the header and schema pages, and another tab's writer
+		// may be committing to the same file: a torn read fails the open with
+		// SQLITE_CORRUPT. In baton mode the fence also makes the exclusive
+		// handle available, released here until the next write window.
+		await withWriteFence(fence, async () => {
+			engine = await openEngine({
+				dbName: config.dbName,
+				role: 'writer',
+				connMode,
+				models: config.models,
+			})
+			engine.release()
+		})
+		return await applySchema(config)
+	} catch (err) {
+		// A later attempt starts from a fresh connection and handle.
+		engine?.close()
+		engine = null
+		throw err
+	}
+}
+
+function storedSchemaVersion(): number | null {
+	const v = engine!.db.selectValue(`SELECT value FROM _ldb_meta WHERE key='schema_version'`)
+	return v === undefined || v === null ? null : Number(v)
+}
+
+/** Idempotent and fenced, so any tab can run it at any time. */
+async function applySchema(config: WriterInit): Promise<boolean> {
+	let wiped = false
+	await withWriteDb(() => {
+		engine!.db.exec(`
+			CREATE TABLE IF NOT EXISTS _ldb_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+			-- Electric sync bookkeeping nothing reads any more; _ldb_ tables
+			-- survive the schema wipe, so existing databases shed them here.
+			DROP TABLE IF EXISTS _ldb_shape;
+			DROP TABLE IF EXISTS _ldb_row_tag;
+		`)
+		const stored = storedSchemaVersion()
+		if (stored !== null && stored !== config.schemaVersion) {
+			// During a deploy rollout, tabs on DIFFERENT app versions wipe on
+			// every boot until the old tabs reload - loud so a wipe loop in the
+			// console reads as "stale tab open", not data loss.
+			console.warn(
+				`[localdb] ${config.dbName}: schema version ${stored} != ${config.schemaVersion} - wiping local cache (a tab on another app version will wipe it back until reloaded)`
+			)
+			engine!.dropUserTables()
+			wiped = true
+		}
+		engine!.db.exec(config.schemaSql)
+		engine!.db.exec(
+			`INSERT INTO _ldb_meta VALUES ('schema_version','${config.schemaVersion}')
+			 ON CONFLICT(key) DO UPDATE SET value=excluded.value`
+		)
+		engine!.flush()
+	})
+	return wiped
+}
+
+function postReady(wiped: boolean): void {
+	if (booted) return
+	booted = true
+	post({ t: 'ready', wiped, connMode })
+	post({ t: 'status', status: { state: 'connecting' } })
+}
+
+function askLeader(config: WriterInit): void {
+	const ask: Ask = {
+		ask: tabId,
+		schemaVersion: config.schemaVersion,
+		schemaSql: config.schemaSql,
+	}
+	statusBc!.postMessage(ask)
+}
+
+/**
+ * Leader side. The version is read from the database, not from this tab's
+ * config: a tab on another app version may have wiped it since. The SQL is
+ * compared too, for a schema that grew without a version bump.
+ */
+async function answer(m: Ask, config: WriterInit): Promise<void> {
+	const schemaReady =
+		m.schemaSql === config.schemaSql && (await withWriteDb(storedSchemaVersion)) === m.schemaVersion
+	const reply: Answer = { to: m.ask, status: leaderStatus!, schemaReady }
+	statusBc!.postMessage(reply)
+}
+
+/** Open the database in this worker and report it. False when that failed. */
+async function boot(config: WriterInit): Promise<boolean> {
+	if (bootFailed) return false
+	try {
+		opening ??= openDb(config)
+		const wiped = await opening
+		if (!booted) {
+			if (connMode === 'single') {
+				readService = new ReadService(engine!, fence, post, {
+					readMode: config.readMode,
+					advise: config.advise,
+					maxUpdateHz: config.maxUpdateHz,
+				})
+			}
+			postReady(wiped)
+			askLeader(config)
+		}
+		return true
+	} catch (err) {
+		opening = null
+		const error = String((err as Error)?.message ?? err)
+		if (booted) {
+			// The readers work without this connection. Only a standby taking
+			// over needs it, and it tries again (seekLease).
+			if (hasLease) {
+				post({ t: 'status', status: { state: 'error', error, retryInMs: LEASE_RETRY_MS } })
+			} else postError(err)
+			return false
+		}
+		bootFailed = true
+		setVisibleLock(false, config.dbName) // a dead tab must not keep sync awake
+		post({
+			t: 'status',
+			status: {
+				state: 'unsupported',
+				reason: 'storage-failed',
+				error:
+					error +
+					(connMode === 'single'
+						? ' (single-connection mode: the local DB may be held open by another tab)'
+						: ''),
+			},
+		})
+		return false
+	}
+}
+
+/**
+ * Leadership: granted immediately in a single tab; otherwise this tab is a
+ * standby until the current leader's tab closes. Once the database is open
+ * the callback promise never resolves, so the lock is held for the worker's
+ * lifetime; a tab that cannot open it returns, passing the lock on.
+ */
+function seekLease(config: WriterInit): void {
+	void navigator.locks
+		.request(writerLockName(config.dbName), { mode: 'exclusive' }, async () => {
+			hasLease = true
+			if (!(await boot(config))) {
+				hasLease = false
+				if (!bootFailed) setTimeout(() => seekLease(config), LEASE_RETRY_MS)
+				return
+			}
+			isLeader = true
+			console.info(`[localdb] ${config.dbName}: sync leader - THIS tab runs the sync transport`)
+			if (manualPause || (pauseWhenHidden && !(await anyTabVisible(config.dbName)))) {
+				postStatus({ state: 'paused' })
+			} else {
+				startSync()
+			}
+			return new Promise<never>(() => {})
+		})
+		.catch(postError)
+}
+
+function onStatusMessage(m: SyncStatus | Ask | Answer, config: WriterInit): void {
+	if (bootFailed) return
+	if ('ask' in m) {
+		// Before its first status the leader has nothing to answer; that
+		// status is broadcast, and makes the waiting tabs ask again.
+		if (isLeader && leaderStatus) void answer(m, config).catch(postError)
+	} else if ('to' in m) {
+		if (isLeader || m.to !== tabId) return
+		if (!booted && !m.schemaReady) {
+			void boot(config)
+			return
+		}
+		postReady(false)
+		post({ t: 'status', status: m.status })
+	} else if (!isLeader) {
+		// Standby tabs relay the leader's status to their own client.
+		if (booted) post({ t: 'status', status: m })
+		else askLeader(config)
+	}
+}
+
 async function init(config: WriterInit) {
 	for (const f of config.fts ?? []) ftsSpecs.set(f.table, f.columns)
 	pauseWhenHidden = config.pauseSyncWhenHidden ?? false
@@ -321,125 +538,35 @@ async function init(config: WriterInit) {
 		})
 		return
 	}
-	const connMode = config.forceConnMode ?? (await resolveConnMode())
+	connMode = config.forceConnMode ?? (await resolveConnMode())
 	console.info(
 		`[localdb] ${config.dbName}: connMode=${connMode}${config.forceConnMode ? ' (forced)' : ''}, schemaVersion=${config.schemaVersion}`
 	)
 	fence = fenceName(config.dbName)
-	try {
-		// Load the wasm module first: the exclusive fence blocks every tab's
-		// reads and commits, so it must not span a fetch and compile.
-		await warmModule()
-		// The open reads the header and schema pages, and another tab's writer
-		// may be committing to the same file: a torn read fails the open with
-		// SQLITE_CORRUPT. In baton mode the fence also makes the exclusive
-		// handle available, released here until the next write window.
-		await withWriteFence(fence, async () => {
-			engine = await openEngine({
-				dbName: config.dbName,
-				role: 'writer',
-				connMode,
-				models: config.models,
-			})
-			engine.release()
-		})
-	} catch (err) {
-		post({
-			t: 'status',
-			status: {
-				state: 'unsupported',
-				reason: 'storage-failed',
-				error:
-					String((err as Error)?.message ?? err) +
-					(connMode === 'single'
-						? ' (single-connection mode: the local DB may be held open by another tab)'
-						: ''),
-			},
-		})
-		return
-	}
 	commits = new BroadcastChannel(commitChannel(config.dbName))
 	statusBc = new BroadcastChannel(statusChannel(config.dbName))
-	statusBc.onmessage = (e) => {
-		// A tab that just opened asks for the current status and the leader
-		// answers that tab alone (the others already have it). Standby tabs
-		// relay the leader's status to their own client.
-		const m = e.data as SyncStatus | { ask: string } | { to: string; status: SyncStatus }
-		if ('ask' in m) {
-			if (isLeader && leaderStatus) statusBc!.postMessage({ to: m.ask, status: leaderStatus })
-		} else if ('to' in m) {
-			if (!isLeader && m.to === tabId) post({ t: 'status', status: m.status })
-		} else if (!isLeader) {
-			post({ t: 'status', status: m })
-		}
-	}
+	statusBc.onmessage = (e) => onStatusMessage(e.data as SyncStatus | Ask | Answer, config)
 	visBc = new BroadcastChannel(visChannel(config.dbName))
 	visBc.onmessage = () => void evaluatePause()
 	// Until told otherwise, assume this tab is visible (the client pushes the
 	// real initial state right after boot).
 	setVisibleLock(true, config.dbName)
 	if (connMode === 'single') {
-		readService = new ReadService(engine!, fence, post, {
-			readMode: config.readMode,
-			advise: config.advise,
-			maxUpdateHz: config.maxUpdateHz,
-		})
+		// This worker hosts the reads, so it needs the database whether it
+		// leads or not.
+		if (!(await boot(config))) return
 	}
-
-	// Schema init is idempotent and fenced, so any tab can run it - readers
-	// (which boot in parallel across tabs) always find the tables.
-	let wiped = false
-	await withWriteDb(() => {
-		engine!.db.exec(`
-			CREATE TABLE IF NOT EXISTS _ldb_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-			-- Electric sync bookkeeping nothing reads any more; _ldb_ tables
-			-- survive the schema wipe, so existing databases shed them here.
-			DROP TABLE IF EXISTS _ldb_shape;
-			DROP TABLE IF EXISTS _ldb_row_tag;
-		`)
-		const stored = engine!.db.selectValue(`SELECT value FROM _ldb_meta WHERE key='schema_version'`)
-		if (stored !== undefined && stored !== null && Number(stored) !== config.schemaVersion) {
-			// During a deploy rollout, tabs on DIFFERENT app versions wipe on
-			// every boot until the old tabs reload - loud so a wipe loop in the
-			// console reads as "stale tab open", not data loss.
-			console.warn(
-				`[localdb] ${config.dbName}: schema version ${stored} != ${config.schemaVersion} - wiping local cache (a tab on another app version will wipe it back until reloaded)`
-			)
-			engine!.dropUserTables()
-			wiped = true
-		}
-		engine!.db.exec(config.schemaSql)
-		engine!.db.exec(
-			`INSERT INTO _ldb_meta VALUES ('schema_version','${config.schemaVersion}')
-			 ON CONFLICT(key) DO UPDATE SET value=excluded.value`
-		)
-		engine!.flush()
-	})
-	post({ t: 'ready', wiped, connMode })
-	postStatus({ state: 'connecting' })
-	statusBc.postMessage({ ask: tabId })
-
-	// Leadership: granted immediately in a single tab; otherwise this tab is
-	// a standby until the current leader's tab closes. The callback promise
-	// never resolves, so the lock is held for the worker's lifetime.
-	let leaseLogged = false
-	void navigator.locks.request(writerLockName(config.dbName), { mode: 'exclusive' }, async () => {
-		isLeader = true
-		leaseLogged = true
-		console.info(`[localdb] ${config.dbName}: sync leader - THIS tab runs the sync transport`)
-		if (manualPause || (pauseWhenHidden && !(await anyTabVisible(config.dbName)))) {
-			postStatus({ state: 'paused' })
-		} else {
-			startSync()
-		}
-		return new Promise<never>(() => {})
-	})
-	// If the lease wasn't granted promptly, another tab is leading - say so,
-	// loudly enough that "why is/isn't this tab syncing" is
-	// answerable from the console alone (the lock callback above still fires
-	// on failover, logging the promotion).
+	seekLease(config)
+	if (booted) return
+	askLeader(config)
 	setTimeout(() => {
-		if (!leaseLogged) {
+		if (!booted) void boot(config)
+	}, ANSWER_TIMEOUT_MS)
+	// If the lease wasn't granted promptly, another tab is leading - say so,
+	// loudly enough that "why is/isn't this tab syncing" is answerable from
+	// the console alone (a later promotion logs itself).
+	setTimeout(() => {
+		if (!hasLease) {
 			console.info(
 				`[localdb] ${config.dbName}: standby - another tab holds the sync lease; this tab reads the shared DB only`
 			)

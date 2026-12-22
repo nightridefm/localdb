@@ -3,7 +3,7 @@
 // every event so the headless driver can assert on window.__events.
 
 import { LocalDb } from '../src/index.ts'
-import { SMOKE_UPSTREAM } from './fake-transport.ts'
+import { SMOKE_UPSTREAM, SMOKE_WASM } from './fake-transport.ts'
 
 type Ev = [string, ...unknown[]]
 const events: Ev[] = []
@@ -26,19 +26,29 @@ const SCHEMA = `
 
 // ?mode=multi|baton|single forces a connection tier (the headless CI
 // driver exercises all three on Chromium); default probes normally.
-const mode = new URLSearchParams(location.search).get('mode') as 'multi' | 'baton' | 'single' | null
+// The multi-tab scenario also picks the database (?db=), the schema version
+// (?v=) and a name for the tab (?tab=).
+const params = new URLSearchParams(location.search)
+const mode = params.get('mode') as 'multi' | 'baton' | 'single' | null
+const tab = params.get('tab') ?? 'main'
+
+// Records when this tab's writer worker loads SQLite (see writer.worker.ts).
+const wasm = new BroadcastChannel(SMOKE_WASM)
+wasm.onmessage = (e: MessageEvent<string>) => {
+	if (e.data === tab) events.push(['writer-wasm'])
+}
 
 const db = new LocalDb(
 	{
-		dbName: `smoke-${mode ?? 'auto'}.db`,
+		dbName: params.get('db') ?? `smoke-${mode ?? 'auto'}.db`,
 		schemaSql: SCHEMA,
-		schemaVersion: 1,
+		schemaVersion: Number(params.get('v') ?? 1),
 		sync: { transport: 'fake', options: { tables: ['upload'] } },
 		readers: 2,
 		...(mode ? { forceConnMode: mode } : {}),
 	},
 	{
-		writer: new Worker('/smoke/dist/writer.worker.js', { type: 'module' }),
+		writer: new Worker('/smoke/dist/writer.worker.js', { type: 'module', name: tab }),
 		spawnReader: () => new Worker('/smoke/dist/reader.worker.js', { type: 'module' }),
 	}
 )

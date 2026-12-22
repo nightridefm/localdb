@@ -12,7 +12,7 @@ each tab   hooks / signals -- LocalDb client (subscriptions, snapshots, delta ca
            reader worker pool - own OPFS handles, query registry,
                  throttled scheduler, hash dedupe, priority lanes
                  ^ commit notices via BroadcastChannel (cross-tab)
-ONE tab    writer worker (Web Locks leader election; hot standbys elsewhere)
+ONE tab    writer worker (Web Locks leader election; idle standbys elsewhere)
            sync transport -> fenced transactions -> flush -> notice
            FTS mirrors built at the first 'live'
 ```
@@ -168,12 +168,21 @@ windows.
 ## Multi-tab
 
 Every tab spawns the writer worker; a never-released exclusive Web Lock
-elects one sync leader per database. Other tabs idle as hot standbys and
-relay the leader's status (a new tab asks for the current status on a
-BroadcastChannel). Reads need no election: the OPFS file is shared, so a
+elects one sync leader per database. Other tabs' writers are standbys: they
+load no SQLite and relay the leader's status (a new tab asks for the
+current status on a BroadcastChannel). Reads need no election: the OPFS file is shared, so a
 new tab's readers see the full dataset at once, and commit notices ride a
 BroadcastChannel. When the leader closes, the lock transfers and the new
-leader starts the transport, which resumes from what it stored.
+leader loads SQLite, opens the database and starts the transport, which
+resumes from what it stored. If that open fails, it passes the lock on and
+tries again later; its reads keep working.
+
+A standby's readers may start once the tables exist, which the leader
+confirms in its answer: same schema SQL, and the version stored in the
+database (read each time, since another tab may have wiped it) is the
+standby's own. Without a confirmation (another app version, no answer
+within 3 s) the standby opens the database and applies its schema itself.
+In `single` mode the writer hosts the reads, so it always opens.
 
 `pauseSyncWhenHidden` uses a census of shared Web Locks, one per visible
 tab; the leader pauses when none is held. Crashed tabs release their locks,
