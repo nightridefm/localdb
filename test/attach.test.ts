@@ -9,6 +9,8 @@
 
 import assert from 'node:assert/strict'
 
+import type { AttachDef } from '../src/types.ts'
+
 import { referencesAlias } from '../src/protocol.ts'
 import { mergeAttachModels, validateAttach, validateModels } from '../src/sql.ts'
 import { createDepsExtractor, quoteQualified } from '../src/worker/engine.ts'
@@ -121,26 +123,27 @@ console.log('referencesAlias ok')
 
 // ── config validation ───────────────────────────────────────────────────
 {
-	validateAttach([{ alias: 'tenant', dbName: 'tenant.db' }], 'project.db')
+	validateAttach([{ alias: 'tenant', dbName: 'tenant.db', schemaVersion: 1 }], 'project.db')
 	const bad: Array<[string, unknown]> = [
-		['non-identifier alias', [{ alias: 'te-nant', dbName: 'x.db' }]],
-		['dotted alias', [{ alias: 'a.b', dbName: 'x.db' }]],
-		['quote injection', [{ alias: 'a"; DROP TABLE t; --', dbName: 'x.db' }]],
-		['reserved main', [{ alias: 'main', dbName: 'x.db' }]],
-		['reserved temp', [{ alias: 'TEMP', dbName: 'x.db' }]],
-		['empty dbName', [{ alias: 'ok', dbName: '' }]],
+		['non-identifier alias', [{ alias: 'te-nant', dbName: 'x.db', schemaVersion: 1 }]],
+		['dotted alias', [{ alias: 'a.b', dbName: 'x.db', schemaVersion: 1 }]],
+		['quote injection', [{ alias: 'a"; DROP TABLE t; --', dbName: 'x.db', schemaVersion: 1 }]],
+		['reserved main', [{ alias: 'main', dbName: 'x.db', schemaVersion: 1 }]],
+		['reserved temp', [{ alias: 'TEMP', dbName: 'x.db', schemaVersion: 1 }]],
+		['no schemaVersion', [{ alias: 'ok', dbName: 'x.db' } as AttachDef]],
+		['empty dbName', [{ alias: 'ok', dbName: '', schemaVersion: 1 }]],
 		[
 			'duplicate alias',
 			[
-				{ alias: 'a', dbName: 'x.db' },
-				{ alias: 'A', dbName: 'y.db' },
+				{ alias: 'a', dbName: 'x.db', schemaVersion: 1 },
+				{ alias: 'A', dbName: 'y.db', schemaVersion: 1 },
 			],
 		],
 		[
 			'duplicate file',
 			[
-				{ alias: 'a', dbName: 'x.db' },
-				{ alias: 'b', dbName: 'x.db' },
+				{ alias: 'a', dbName: 'x.db', schemaVersion: 1 },
+				{ alias: 'b', dbName: 'x.db', schemaVersion: 1 },
 			],
 		],
 	]
@@ -154,7 +157,7 @@ console.log('referencesAlias ok')
 	}
 	// Attaching your own file is a config mistake, not a no-op.
 	assert.throws(
-		() => validateAttach([{ alias: 'self', dbName: 'project.db' }], 'project.db'),
+		() => validateAttach([{ alias: 'self', dbName: 'project.db', schemaVersion: 1 }], 'project.db'),
 		/own file/
 	)
 }
@@ -176,14 +179,21 @@ console.log('validateAttach ok')
 	const attached = { Upload: meta({ table: 'upload', jsonColumns: ['meta'] }) }
 
 	// Compatible: same column, same typing on both sides.
-	const okMerged = mergeAttachModels(own, [{ alias: 'tenant', dbName: 't.db', models: attached }])!
+	const okMerged = mergeAttachModels(own, [
+		{ alias: 'tenant', dbName: 't.db', schemaVersion: 1, models: attached },
+	])!
 	assert.deepEqual(Object.keys(okMerged).sort(), ['Link', 'tenant:Upload'])
 	validateModels(okMerged)
 
 	// Model NAMES may legitimately collide across databases - the alias
 	// prefix is what keeps the merged map from losing one of them.
 	const sameName = mergeAttachModels({ Row: meta({ table: 'link' }) }, [
-		{ alias: 'tenant', dbName: 't.db', models: { Row: meta({ table: 'upload' }) } },
+		{
+			alias: 'tenant',
+			dbName: 't.db',
+			schemaVersion: 1,
+			models: { Row: meta({ table: 'upload' }) },
+		},
 	])!
 	assert.equal(Object.keys(sameName).length, 2)
 
@@ -191,12 +201,17 @@ console.log('validateAttach ok')
 	// embedHints is name-global, so this cannot be delivered correctly and
 	// must fail at boot rather than mis-typing rows later.
 	const clash = mergeAttachModels(own, [
-		{ alias: 'tenant', dbName: 't.db', models: { Upload: meta({ table: 'upload' }) } },
+		{
+			alias: 'tenant',
+			dbName: 't.db',
+			schemaVersion: 1,
+			models: { Upload: meta({ table: 'upload' }) },
+		},
 	])!
 	assert.throws(() => validateModels(clash), /collides with a JSON\/list column/)
 
 	// No attached models -> the owning map is passed straight through.
-	assert.equal(mergeAttachModels(own, [{ alias: 'tenant', dbName: 't.db' }]), own)
+	assert.equal(mergeAttachModels(own, [{ alias: 'tenant', dbName: 't.db', schemaVersion: 1 }]), own)
 }
 console.log('mergeAttachModels + validateModels ok')
 

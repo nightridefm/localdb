@@ -2,7 +2,7 @@
 // transport (fake-transport.ts), subscribes a few queries, and records
 // every event so the headless driver can assert on window.__events.
 
-import { LocalDb } from '../src/index.ts'
+import { framePort, LocalDb, serveFrames } from '../src/index.ts'
 import { SMOKE_UPSTREAM, SMOKE_WASM } from './fake-transport.ts'
 
 type Ev = [string, ...unknown[]]
@@ -11,9 +11,11 @@ const w = globalThis as unknown as {
 	__events: Ev[]
 	__db: LocalDb
 	__error: string | null
+	__readers: Worker[]
 }
 w.__events = events
 w.__error = null
+w.__readers = []
 
 const SCHEMA = `
 	CREATE TABLE IF NOT EXISTS upload (
@@ -38,20 +40,31 @@ wasm.onmessage = (e: MessageEvent<string>) => {
 	if (e.data === tab) events.push(['writer-wasm'])
 }
 
+// In a frame (the panes scenario) this is a remote client of the top page.
+const dbName = params.get('db') ?? `smoke-${mode ?? 'auto'}.db`
+const remote = framePort(dbName)
+
 const db = new LocalDb(
 	{
-		dbName: params.get('db') ?? `smoke-${mode ?? 'auto'}.db`,
+		dbName,
 		schemaSql: SCHEMA,
 		schemaVersion: Number(params.get('v') ?? 1),
 		sync: { transport: 'fake', options: { tables: ['upload'] } },
 		readers: 2,
 		...(mode ? { forceConnMode: mode } : {}),
 	},
-	{
-		writer: new Worker('/smoke/dist/writer.worker.js', { type: 'module', name: tab }),
-		spawnReader: () => new Worker('/smoke/dist/reader.worker.js', { type: 'module' }),
-	}
+	remote
+		? { remote }
+		: {
+				writer: new Worker('/smoke/dist/writer.worker.js', { type: 'module', name: tab }),
+				spawnReader: () => {
+					const r = new Worker('/smoke/dist/reader.worker.js', { type: 'module' })
+					w.__readers.push(r)
+					return r
+				},
+			}
 )
+if (!remote) serveFrames(db)
 w.__db = db
 // The driver appends upstream changes through this (see fake-transport.ts).
 const upstream = new BroadcastChannel(SMOKE_UPSTREAM)

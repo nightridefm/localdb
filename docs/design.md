@@ -31,7 +31,7 @@ Three kinds of thread, one job each:
 
 The local database is a disposable cache. Durability is Postgres's job, so
 the writer runs `synchronous=OFF` with an in-memory journal, and every
-recovery path is "wipe and resync" (`schemaVersion` bump, corruption).
+recovery path is "start a fresh file and resync" (`schemaVersion` bump).
 
 ## Connection modes
 
@@ -107,8 +107,7 @@ JSON and scalar lists as JSON text. Model metadata only drives delivery.
 **FTS mirrors** (`fts`) are built when the transport first reports
 `live`: an external-content FTS5 table, its three sync triggers and one
 `rebuild`, so the initial load inserts without trigger maintenance. From
-then on the triggers keep the mirror current; a `schemaVersion` wipe drops
-it with its table.
+then on the triggers keep the mirror current.
 
 ## Read path
 
@@ -178,23 +177,61 @@ resumes from what it stored. If that open fails, it passes the lock on and
 tries again later; its reads keep working.
 
 A standby's readers may start once the tables exist, which the leader
-confirms in its answer: same schema SQL, and the version stored in the
-database (read each time, since another tab may have wiped it) is the
-standby's own. Without a confirmation (another app version, no answer
-within 3 s) the standby opens the database and applies its schema itself.
+confirms in its answer when it applied the same schema SQL. Without a
+confirmation (SQL that changed without a version bump, no answer within
+3 s) the standby opens the database and applies its schema itself.
 In `single` mode the writer hosts the reads, so it always opens.
 
 `pauseSyncWhenHidden` uses a census of shared Web Locks, one per visible
 tab; the leader pauses when none is held. Crashed tabs release their locks,
-so the census cannot wedge. A `schemaVersion` mismatch wipes the cache;
-during a deploy, tabs on different app versions wipe it back and forth
-until the old tabs reload, which the console warning says.
+so the census cannot wedge.
+
+**Schema versions.** Each `schemaVersion` has its own file,
+`<dbName>@v<schemaVersion>`, and every lock and channel is named after the
+file. During a deploy, tabs on the old and the new app version therefore
+each sync and read their own copy, with a leader each, and share nothing.
+A tab that becomes leader deletes the other versions' files whose writer
+lock is free: a live tab's version always has a leader or a candidate for
+it, so a free lock means nobody uses the file. The cost is a second sync
+and a second copy on disk until the old tabs close and a new leader boots.
+
+## Remote clients (frames)
+
+A frame cannot outlive its top-level document, so that document can own the
+workers for every frame in it. A remote client is a `LocalDb` with a port
+instead of workers:
+
+```
+top-level document (host)              frame (remote client)
+  LocalDb  writer                        LocalDb, no workers
+    reader 0..n <------ MessagePort -------
+    LocalDb <------- control port --------
+```
+
+- **Reads bypass the host's main thread.** Each pool member serves the
+  client on a port of its own. `ReadService` keeps a set of subscribed
+  channels per query: a shared query runs once per commit, one channel gets
+  the transferred buffer and the others copies. A new subscriber resets the
+  query's ship state, so the earlier ones receive one redundant full result.
+- **The control port carries the rest:** the handshake, every sync status,
+  sync controls, and the pool's lifecycle. When the host's pool goes (crash,
+  park), its clients run the same `repool` with the same arguments, and get
+  ports to the next pool once it is ready.
+- **A Web Lock marks the client's life.** Its document holds it from before
+  it connects; the host and the readers request it, and being granted it
+  means the document is gone, however it went.
+- **The handshake compares the config** that shapes results. A frame from
+  another deploy is refused (`host-mismatch`) rather than served rows of
+  another schema.
+- Not a SharedWorker: OPFS sync access handles exist only in dedicated
+  workers.
 
 ## Cross-database joins (`attach`)
 
 Readers can ATTACH other localdb files read-only, so a per-project
 database can join a shared tenant database. Each file keeps its own
-`LocalDb`, writer, transport and `schemaVersion`; writers never attach.
+`LocalDb`, writer, transport and `schemaVersion` (which `attach` must name,
+since it is part of the file name); writers never attach.
 
 - Dependencies from the authorizer are schema-qualified (`tenant.x`), and
   each reader subscribes to every attached database's commit channel, so a

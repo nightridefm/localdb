@@ -18,9 +18,11 @@
 
 import type {
 	AnalyzeEntry,
+	FromHost,
 	FromReader,
 	FromWriter,
 	QueryKey,
+	ToHost,
 	ToReader,
 	ToWriter,
 } from '../protocol.ts'
@@ -34,10 +36,57 @@ import type {
 	Unsubscribe,
 } from '../types.ts'
 
-import { hashString, queryKey, referencesAlias, routingTable } from '../protocol.ts'
+import {
+	clientLockName,
+	dbFileName,
+	hashString,
+	queryKey,
+	referencesAlias,
+	routingTable,
+} from '../protocol.ts'
 import { mergeAttachModels, validateAttach, validateModels } from '../sql.ts'
 
 type Listener = (result: QueryResult) => void
+
+/** Where a local client gets its workers. */
+export type LocalWorkers = { writer: Worker; spawnReader: () => Worker }
+
+/**
+ * A remote client runs on the workers of another LocalDb (its host) and
+ * starts none. `remote` is a port whose other end went to the host's
+ * accept(); see framePort for frames. The host must outlive the client: a
+ * frame may connect to its top-level document, a popped-out window is its
+ * own host.
+ */
+export type RemoteSource = { remote: MessagePort }
+
+/** Something that hosts a read service: a reader, the 'single' writer, or a port to either. */
+type PoolMember = {
+	postMessage: (m: ToReader, transfer?: Transferable[]) => void
+	close: () => void
+}
+
+/**
+ * What must be equal for a remote client to share a host's pool: the file
+ * and its schema, and every setting that shapes results or their delivery.
+ * By name, so a refusal can say what differs.
+ */
+function sharedConfig(c: LocalDbConfig): Record<string, string> {
+	const shared = {
+		dbName: c.dbName,
+		schemaVersion: c.schemaVersion,
+		schemaSql: c.schemaSql,
+		models: c.models,
+		attach: c.attach,
+		attachReaders: c.attachReaders,
+		fts: c.fts,
+		readMode: c.readMode,
+		alignCommits: c.alignCommits,
+		maxUpdateHz: c.maxUpdateHz,
+		advise: c.advise,
+	}
+	return Object.fromEntries(Object.entries(shared).map(([k, v]) => [k, JSON.stringify(v) ?? '']))
+}
 
 type Subscription = {
 	key: QueryKey
@@ -57,8 +106,19 @@ const decoder = new TextDecoder()
 const DEFAULT_PARK_HIDDEN_MS = 0
 
 export class LocalDb {
-	private writer: Worker
-	private readers: Worker[] = []
+	/** null on a remote client. */
+	private writer: Worker | null = null
+	/** The read pool; in 'single' mode its one member is the writer. */
+	private readers: PoolMember[] = []
+	/** Host side: the control port of each remote client, with its lock. */
+	private clients = new Map<MessagePort, string>()
+	/** Remote client side: the control port to the host. */
+	private host: MessagePort | null = null
+	/** Resolves once 'connect' is sent; anything else has to follow it. */
+	private connected: Promise<void> | null = null
+	private releaseLock: (() => void) | null = null
+	/** Remote client side: the host's wideCount(). */
+	private hostWide = 0
 	/** Outstanding one-shot queries per reader - least-loaded routing. */
 	private readerLoad: number[] = []
 	/** query id -> reader index, so completion can decrement readerLoad. */
@@ -148,7 +208,7 @@ export class LocalDb {
 
 	constructor(
 		public readonly config: LocalDbConfig,
-		private workers: { writer: Worker; spawnReader: () => Worker }
+		private source: LocalWorkers | RemoteSource
 	) {
 		this.attach = config.attach ?? []
 		this.attachAliases = this.attach.map((a) => a.alias)
@@ -161,7 +221,6 @@ export class LocalDb {
 		// collision-free: a column that is boolean in one db and text in
 		// another cannot be delivered correctly by a name-global mapping.
 		if (this.readerModels) validateModels(this.readerModels)
-		this.writer = workers.writer
 		this.readyPromise = new Promise<void>((res, rej) => {
 			this.readyResolve = res
 			this.readyReject = rej
@@ -169,18 +228,24 @@ export class LocalDb {
 		// The registered handler marks a terminal rejection as handled for
 		// apps that never await ready(); callers who do still see it.
 		this.readyPromise.catch(() => {})
+		if ('remote' in source) this.connectToHost(source.remote)
+		else this.startWorkers(source)
+	}
 
+	private startWorkers(workers: LocalWorkers): void {
+		const { config } = this
+		const writer = (this.writer = workers.writer)
 		// A writer worker that dies before posting anything (wasm load
 		// failure, CSP, OOM) would otherwise leave the app on an infinite
 		// spinner - surface it as the terminal unsupported status.
-		this.writer.onerror = (e: ErrorEvent) => {
+		writer.onerror = (e: ErrorEvent) => {
 			this.emitStatus({
 				state: 'unsupported',
 				reason: 'worker-failed',
 				error: e.message || 'worker crashed',
 			})
 		}
-		this.writer.onmessage = (e: MessageEvent<FromWriter | FromReader>) => {
+		writer.onmessage = (e: MessageEvent<FromWriter | FromReader>) => {
 			const m = e.data
 			if (m.t === 'ready') {
 				this.connMode = m.connMode
@@ -188,7 +253,12 @@ export class LocalDb {
 				else {
 					// SAHPool: one connection per file, so the pre-spawned pool can
 					// never open it. Tear it down and host reads on the writer.
+					// It lives as long as this client, so closing the pool leaves it.
 					this.terminatePool()
+					this.addMember({
+						postMessage: (m, transfer) => writer.postMessage(m, transfer ?? []),
+						close: () => {},
+					})
 					this.flushOutbox()
 				}
 			} else if (m.t === 'status') {
@@ -203,10 +273,11 @@ export class LocalDb {
 			}
 		}
 
-		this.send(this.writer, {
+		this.toWriter({
 			t: 'init',
 			config: {
-				dbName: config.dbName,
+				dbName: dbFileName(config.dbName, config.schemaVersion),
+				baseName: config.dbName,
 				pauseSyncWhenHidden: config.pauseSyncWhenHidden,
 				forceConnMode: config.forceConnMode,
 				schemaSql: config.schemaSql,
@@ -234,8 +305,8 @@ export class LocalDb {
 				const msg: ToReader & ToWriter = { t: 'visibility', hidden: document.hidden }
 				// Writer always gets it (drives the cross-tab pause census);
 				// readers get it for delivery throttling.
-				this.writer.postMessage(msg)
-				for (const r of this.readers) r.postMessage(msg)
+				writer.postMessage(msg)
+				if (this.connMode !== 'single') for (const r of this.readers) r.postMessage(msg)
 				this.onVisibilityChange(document.hidden)
 			}
 			document.addEventListener('visibilitychange', this.visibilityHandler)
@@ -251,15 +322,18 @@ export class LocalDb {
 
 	/** Create the worker objects (no r-init yet - the mode isn't known). */
 	private spawnPool(): void {
+		if ('remote' in this.source) return // the host sends ports to its new pool
 		// Handlers are bound to THIS pool generation: a terminated worker's
 		// queued events (late results, a crash racing a repool) must never
 		// touch the replacement pool's bookkeeping.
 		const gen = this.poolGeneration
 		const n = this.poolSize()
 		for (let i = 0; i < n; i++) {
-			const w = this.workers.spawnReader()
-			this.readers.push(w)
-			this.readerLoad.push(0)
+			const w = this.source.spawnReader()
+			this.addMember({
+				postMessage: (m, transfer) => w.postMessage(m, transfer ?? []),
+				close: () => w.terminate(),
+			})
 			w.onmessage = (e: MessageEvent<FromReader>) => {
 				if (gen !== this.poolGeneration) return
 				if (e.data.t === 'r-ready') this.onReaderReady()
@@ -271,10 +345,15 @@ export class LocalDb {
 		}
 	}
 
-	/** Terminate every pool member and invalidate their handlers. */
+	private addMember(m: PoolMember): void {
+		this.readers.push(m)
+		this.readerLoad.push(0)
+	}
+
+	/** Close every pool member and invalidate their handlers. */
 	private terminatePool(): void {
 		this.poolGeneration++
-		for (const r of this.readers) r.terminate()
+		for (const r of this.readers) r.close()
 		this.readers = []
 		this.readerLoad = []
 		this.subReader.clear()
@@ -321,6 +400,9 @@ export class LocalDb {
 	 * - 'never': terminal or destroyed; queued work is dropped too.
 	 */
 	private repool(error: Error | null, next: 'now' | 'later' | 'never'): void {
+		// Remote clients lose the same pool, so they do the same. ('never'
+		// reaches them as the terminal status that caused it.)
+		if (next !== 'never') this.toClients({ t: 'repool', error: error?.message ?? null, next })
 		// New read traffic queues in the outbox until a pool is back.
 		if (next !== 'never') this.topologyReady = false
 		this.terminatePool()
@@ -347,7 +429,7 @@ export class LocalDb {
 		if (next === 'never') this.outbox = []
 		if (next !== 'now') return
 		this.spawnPool()
-		if (this.connMode === 'multi' || this.connMode === 'baton') this.initReaders()
+		if (this.writer && this.connMode) this.initReaders()
 		// The new workers have empty registries. Queued (un)subscribes were
 		// aimed at no pool or a dead one - drop them so registry subscriber
 		// counts stay 1:1 with client-side subscriptions, then replay. The
@@ -364,11 +446,14 @@ export class LocalDb {
 		// Only the first `wide` readers attach the other files; the rest open
 		// one file as before. Cross-db queries route to [0, wide).
 		const wide = this.wideCount()
-		const attach = this.attach.map((a) => ({ alias: a.alias, dbName: a.dbName }))
+		const attach = this.attach.map((a) => ({
+			alias: a.alias,
+			dbName: dbFileName(a.dbName, a.schemaVersion),
+		}))
 		for (let i = 0; i < this.readers.length; i++) {
 			this.readers[i]!.postMessage({
 				t: 'r-init',
-				dbName: this.config.dbName,
+				dbName: dbFileName(this.config.dbName, this.config.schemaVersion),
 				connMode: this.connMode === 'baton' ? 'baton' : 'multi',
 				readMode: this.config.alignCommits ? 'fence' : this.config.readMode,
 				advise: this.config.advise,
@@ -393,6 +478,108 @@ export class LocalDb {
 		this.outbox = []
 		for (const m of queued) this.routeReaderMsg(m)
 		this.readyResolve()
+		for (const client of this.clients.keys()) this.sendPorts(client)
+	}
+
+	// ── Remote clients: host side ─────────────────────────────────────────
+
+	/**
+	 * Serve a remote client (`new LocalDb(config, { remote })`) whose control
+	 * port this is the other end of. It reads through this instance's pool
+	 * over ports of its own and starts no worker. serveFrames calls this for
+	 * same-origin frames.
+	 */
+	accept(port: MessagePort): void {
+		port.onmessage = (e: MessageEvent<ToHost>) => {
+			const m = e.data
+			if (m.t !== 'connect') {
+				if (!this.destroyed && this.clients.has(port)) this.toWriter(m)
+				return
+			}
+			const refuse = (reason: 'host-mismatch' | 'host-closed', error: string) =>
+				port.postMessage({
+					t: 'status',
+					status: { state: 'unsupported', reason, error },
+				} satisfies FromHost)
+			if (this.destroyed) return refuse('host-closed', 'the host LocalDb was destroyed')
+			const own = sharedConfig(this.config)
+			const differs = Object.keys(own).filter((k) => own[k] !== m.config[k])
+			if (differs.length) {
+				return refuse('host-mismatch', `the host has a different ${differs.join(', ')}`)
+			}
+			this.clients.set(port, m.lock)
+			if (this.lastStatus) {
+				port.postMessage({ t: 'status', status: this.lastStatus } satisfies FromHost)
+			}
+			if (this.topologyReady) this.sendPorts(port)
+			// Granted once the client's document is gone (see clientLockName).
+			void navigator.locks.request(m.lock, { mode: 'shared' }, () => {
+				this.clients.delete(port)
+				port.close()
+			})
+		}
+	}
+
+	private toClients(m: FromHost): void {
+		for (const client of this.clients.keys()) client.postMessage(m)
+	}
+
+	/** Connect a client straight to every pool member. */
+	private sendPorts(client: MessagePort): void {
+		const lock = this.clients.get(client)!
+		const ports = this.readers.map((r) => {
+			const { port1, port2 } = new MessageChannel()
+			r.postMessage({ t: 'r-port', lock }, [port1])
+			return port2
+		})
+		client.postMessage(
+			{ t: 'ports', connMode: this.connMode!, wide: this.wideCount() } satisfies FromHost,
+			ports
+		)
+	}
+
+	// ── Remote clients: client side ───────────────────────────────────────
+
+	private connectToHost(host: MessagePort): void {
+		this.host = host
+		host.onmessage = (e: MessageEvent<FromHost>) => {
+			if (this.destroyed || this.terminalError) return
+			const m = e.data
+			if (m.t === 'status') this.emitStatus(m.status)
+			else if (m.t === 'repool') this.repool(m.error === null ? null : new Error(m.error), m.next)
+			else {
+				this.terminatePool()
+				this.connMode = m.connMode
+				this.hostWide = m.wide
+				const gen = this.poolGeneration
+				for (const port of e.ports) {
+					this.addMember({
+						postMessage: (r) => port.postMessage(r),
+						close: () => port.close(),
+					})
+					port.onmessage = (r: MessageEvent<FromReader>) => {
+						if (gen === this.poolGeneration) this.onReaderMessage(r.data)
+					}
+				}
+				this.flushOutbox()
+			}
+		}
+		// Held before connecting: the host and its workers take a grant of this
+		// lock to mean this document is gone.
+		const file = dbFileName(this.config.dbName, this.config.schemaVersion)
+		const lock = clientLockName(file, crypto.randomUUID())
+		this.connected = new Promise((connected) => {
+			void navigator.locks.request(lock, () => {
+				if (this.destroyed) return
+				host.postMessage({
+					t: 'connect',
+					config: sharedConfig(this.config),
+					lock,
+				} satisfies ToHost)
+				connected()
+				return new Promise<void>((release) => (this.releaseLock = release))
+			})
+		})
 	}
 
 	// ── Hidden-tab parking ────────────────────────────────────────────────
@@ -433,6 +620,7 @@ export class LocalDb {
 	private emitStatus(status: SyncStatus): void {
 		if (this.destroyed) return
 		this.lastStatus = status
+		this.toClients({ t: 'status', status })
 		for (const l of this.statusListeners) l(status)
 		if (status.state === 'unsupported') this.onTerminal(status)
 	}
@@ -587,20 +775,18 @@ export class LocalDb {
 			this.outbox.push(m)
 			return
 		}
-		if (this.connMode === 'single' || this.readers.length === 0) {
-			// 'single' hosts reads on the writer connection, which has no
-			// attachments and cannot get any (SAHPool handles are exclusive per
-			// file). Fail cross-db reads with that reason rather than letting
-			// SQLite answer "no such table: tenant.x".
-			if (this.attachAliases.length && this.rejectCrossDbInSingleMode(m)) return
-			this.writer.postMessage(m)
-			return
+		// 'single' hosts reads on the writer connection, which has no
+		// attachments and cannot get any (SAHPool handles are exclusive per
+		// file). Fail cross-db reads with that reason rather than letting
+		// SQLite answer "no such table: tenant.x".
+		if (this.connMode === 'single' && this.attachAliases.length) {
+			if (this.rejectCrossDbInSingleMode(m)) return
 		}
 		if (m.t === 'query') {
 			// Cross-db members of the batch can only run on a wide reader; the
 			// rest still spread over the whole pool. Two dispatches, so a loader
 			// mixing both kinds keeps its parallelism.
-			const cross = this.attachAliases.length ? m.queries.filter((q) => this.isCrossDb(q.sql)) : []
+			const cross = this.wideCount() ? m.queries.filter((q) => this.isCrossDb(q.sql)) : []
 			if (cross.length) {
 				const plain = m.queries.filter((q) => !this.isCrossDb(q.sql))
 				this.dispatchBatch(cross, this.wideCount())
@@ -636,7 +822,8 @@ export class LocalDb {
 				// commits. Reader 0 is always wide (it can run cross-db queries).
 				idx = 0
 			} else {
-				const lane = this.isCrossDb(sql) ? this.wideCount() : this.readers.length
+				const wide = this.wideCount()
+				const lane = wide && this.isCrossDb(sql) ? wide : this.readers.length
 				const table = routingTable(sql)
 				idx = (table ? hashString(table) : hashString(key)) % lane
 			}
@@ -684,7 +871,8 @@ export class LocalDb {
 	 * reader 0 is wide whenever anything is attached.
 	 */
 	private wideCount(): number {
-		if (!this.attach.length || !this.readers.length) return 0
+		if (this.host) return this.hostWide
+		if (!this.attach.length || this.connMode === 'single') return 0
 		return Math.max(1, Math.min(this.config.attachReaders ?? 1, this.readers.length))
 	}
 
@@ -710,7 +898,7 @@ export class LocalDb {
 				results: bad.map((q) => ({ id: q.id, error: why })),
 			})
 			const rest = m.queries.filter((q) => !this.isCrossDb(q.sql))
-			if (rest.length) this.writer.postMessage({ t: 'query', queries: rest } satisfies ToReader)
+			if (rest.length) this.dispatchBatch(rest, 1)
 			return true
 		}
 		return false
@@ -847,14 +1035,15 @@ export class LocalDb {
 	 * Pause sync for THIS tab's writer (reads keep serving the local data).
 	 * If this tab is the sync leader, the transport stops; a standby records
 	 * the flag and honours it if promoted. Overrides pauseSyncWhenHidden's
-	 * census until resumeSync().
+	 * census until resumeSync(). A remote client pauses its host's writer, so
+	 * the whole tab; likewise resumeSync and syncCommand.
 	 */
 	pauseSync(): void {
-		this.send(this.writer, { t: 'pause' })
+		this.toWriter({ t: 'pause' })
 	}
 
 	resumeSync(): void {
-		this.send(this.writer, { t: 'resume' })
+		this.toWriter({ t: 'resume' })
 	}
 
 	/**
@@ -862,16 +1051,27 @@ export class LocalDb {
 	 * `{ want: [...] }` to change what localsync syncs.
 	 */
 	syncCommand(payload: unknown): void {
-		this.send(this.writer, { t: 'sync-command', payload })
+		this.toWriter({ t: 'sync-command', payload })
 	}
 
 	destroy(): void {
 		if (this.destroyed) return
+		this.toClients({
+			t: 'status',
+			status: {
+				state: 'unsupported',
+				reason: 'host-closed',
+				error: 'the host LocalDb was destroyed',
+			},
+		})
+		this.clients.clear()
 		this.destroyed = true
 		if (this.visibilityHandler)
 			document.removeEventListener('visibilitychange', this.visibilityHandler)
 		if (this.parkTimer) clearTimeout(this.parkTimer)
-		this.writer.terminate()
+		this.writer?.terminate()
+		this.releaseLock?.()
+		this.host?.close()
 		// Settle every outstanding promise - nothing can answer them now.
 		this.repool(new Error('LocalDb destroyed'), 'never')
 		this.subs.clear()
@@ -880,7 +1080,9 @@ export class LocalDb {
 		this.adviceListeners.clear()
 	}
 
-	private send(w: Worker, m: ToWriter): void {
-		w.postMessage(m)
+	/** To this tab's writer: directly, or through the host's control port. */
+	private toWriter(m: ToWriter): void {
+		if (this.writer) this.writer.postMessage(m)
+		else void this.connected!.then(() => this.host!.postMessage(m))
 	}
 }

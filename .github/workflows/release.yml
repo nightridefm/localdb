@@ -29,6 +29,7 @@ jobs:
       - run: pnpm check
       - run: pnpm lint
       - run: pnpm test
+      - run: pnpm smoke
       # pack runs prepare (scripts/build-dist.mjs), so the tarball carries dist/.
       - run: pnpm pack
       - name: release

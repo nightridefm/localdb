@@ -20,8 +20,9 @@
 // those queries closed while leaving single-db queries working.
 //
 // 'multi' and 'baton' also run a multi-tab scenario (runTabs): only the
-// leader's writer loads SQLite, failover, mixed schema versions, tabs
-// booting at once, and a leader that never answers.
+// leader's writer loads SQLite, failover, tabs booting at once, and a leader
+// that never answers. Every tier runs two schema versions side by side
+// (runVersions), and iframes on the top page's pool (runPanes).
 //
 // Usage: node harness/run-smoke.mjs [multi baton single]   (default: all)
 // Env:   CHROME_BIN (browser binary), SMOKE_PORT, SMOKE_CDP_PORT
@@ -283,12 +284,8 @@ async function runAttach(mode, page) {
 	)
 }
 
-/**
- * Several tabs on one database (smoke/index.html, one page per tab). Only
- * the leader's writer may load SQLite; a standby loads it when it takes
- * over, or when the leader cannot confirm its schema.
- */
-async function runTabs(mode) {
+/** Opens smoke/index.html tabs that share databases, by tab name. */
+function tabOpener(mode) {
 	const base = `http://127.0.0.1:${PORT}/smoke/?mode=${mode}`
 	const pages = new Set()
 	const open = async (name, db, v = 1) => {
@@ -298,6 +295,14 @@ async function runTabs(mode) {
 		const tab = {
 			name,
 			evaluate: page.evaluate,
+			// Page.evaluate returns plain values, so async results go via window.
+			resolve: async (expression) => {
+				await page.evaluate(
+					`window.__r = undefined; void (async () => { window.__r = { v: await (${expression}) } })()`
+				)
+				await waitFor(() => page.evaluate('!!window.__r'), expression, STEP_TIMEOUT_MS)
+				return page.evaluate('window.__r.v')
+			},
 			has: async (k, ...rest) =>
 				(await events()).some(
 					(e) => e[0] === k && rest.every((r, i) => e[e.length - rest.length + i] === r)
@@ -311,6 +316,19 @@ async function runTabs(mode) {
 		pages.add(tab)
 		return tab
 	}
+	const closeAll = async () => {
+		for (const p of pages) await p.close()
+	}
+	return { open, closeAll }
+}
+
+/**
+ * Several tabs on one database (smoke/index.html, one page per tab). Only
+ * the leader's writer may load SQLite; a standby loads it when it takes
+ * over, or when the leader does not confirm its schema.
+ */
+async function runTabs(mode) {
+	const { open, closeAll } = tabOpener(mode)
 	const noWasm = async (tab, when) => {
 		if (await tab.has('writer-wasm')) throw new Error(`tab ${tab.name} loaded SQLite ${when}`)
 	}
@@ -342,18 +360,7 @@ async function runTabs(mode) {
 		await c.sees('commit from the new leader', 'count', 52)
 		await noWasm(c, 'though b took over')
 
-		// Another schema version opens (and wipes) by itself; the leader's next
-		// catch-up refills it. Then a tab on the leader's own version must not
-		// be told its schema is in place: the database holds the other one.
-		const d = await open('d', 'tabs', 2)
-		await d.sees('opens for its own schema version', 'writer-wasm')
-		await d.sees('boots', 'mode', mode)
-		await d.evaluate(`window.__upstream('insert')`)
-		await d.sees('refilled after the wipe', 'count', 53)
-		const e = await open('e', 'tabs')
-		await e.sees('opens over the other version', 'writer-wasm')
-		await e.sees('boots', 'mode', mode)
-		for (const t of [b, c, d, e]) await t.close()
+		for (const t of [b, c]) await t.close()
 
 		// Panes of one window boot at once: still a single SQLite writer.
 		const panes = await Promise.all(['p1', 'p2', 'p3', 'p4'].map((n) => open(n, 'panes')))
@@ -365,13 +372,125 @@ async function runTabs(mode) {
 
 		// A lock holder that never answers: the tab opens by itself.
 		await panes[0].evaluate(
-			`void navigator.locks.request('ldb:writer:mute-${mode}.db', () => new Promise(() => {}))`
+			`void navigator.locks.request('ldb:writer:mute-${mode}.db@v1', () => new Promise(() => {}))`
 		)
 		const m = await open('m', 'mute')
 		await m.sees('boots without an answer', 'mode', mode)
 		await m.sees('serves reads', 'count', 0)
 	} finally {
-		for (const p of pages) await p.close()
+		await closeAll()
+	}
+}
+
+/**
+ * Two app versions side by side (a deploy): each has its own file, so
+ * neither sees the other, and a file goes once no tab uses its version.
+ */
+async function runVersions(mode) {
+	const { open, closeAll } = tabOpener(mode)
+	const base = `ver-${mode}.db`
+	const listFiles = `(async () => {
+		const names = []
+		for await (const n of (await navigator.storage.getDirectory()).keys())
+			if (n.includes('${base}')) names.push(n.replace('.ldb-', ''))
+		return names.sort().join()
+	})()`
+	const files = (tab, want) =>
+		waitFor(async () => (await tab.resolve(listFiles)) === want, `files: ${want}`, STEP_TIMEOUT_MS)
+	const count = (tab) =>
+		tab.resolve(`window.__db.query('SELECT count(*) AS n FROM upload').then((r) => r[0].n)`)
+	try {
+		const old = await open('old', 'ver')
+		await old.sees('count=50', 'count', 50)
+		// The unversioned file localdb used before versions had their own.
+		await old.resolve(
+			`navigator.storage.getDirectory().then((d) => d.getFileHandle('${base}', { create: true })).then(() => 1)`
+		)
+		const next = await open('next', 'ver', 2)
+		await next.sees('syncs its own file', 'count', 50)
+		await files(next, `${base}@v1,${base}@v2`)
+		if ((await count(old)) !== 50) throw new Error('the old version lost its rows')
+		await old.evaluate(`window.__upstream('insert')`)
+		await old.sees('old version keeps syncing', 'count', 51)
+		await next.sees('new version keeps syncing', 'count', 51)
+		if (await old.has('count', 0)) throw new Error('the old version saw an emptied table')
+
+		// The old tab goes first, then the next leader deletes its file.
+		await old.close()
+		await next.close()
+		const after = await open('after', 'ver', 2)
+		await after.sees('reuses its file', 'count', 51)
+		await files(after, `${base}@v2`)
+	} finally {
+		await closeAll()
+	}
+}
+
+/**
+ * Panes: same-origin iframes whose LocalDbs run on the top page's pool. The
+ * panes must start no worker, and see what the page sees through commits, a
+ * reader crash and another pane closing.
+ */
+async function runPanes(mode) {
+	const { open, closeAll } = tabOpener(mode)
+	const addPane = (name, v = 1) => `(() => {
+		const f = document.createElement('iframe')
+		f.id = '${name}'
+		f.src = '/smoke/?mode=${mode}&tab=${name}&db=frames-${mode}.db&v=${v}'
+		document.body.append(f)
+	})()`
+	const frame = (name) => `document.getElementById('${name}').contentWindow`
+	try {
+		const top = await open('top', 'frames')
+		const events = async (name) =>
+			JSON.parse((await top.evaluate(`JSON.stringify(${frame(name)}.__events || [])`)) || '[]')
+		const paneSees = (name, what, k, ...rest) =>
+			waitFor(
+				async () =>
+					(await events(name)).some(
+						(e) => e[0] === k && rest.every((r, i) => e[e.length - rest.length + i] === r)
+					),
+				`pane ${name}: ${what}`,
+				STEP_TIMEOUT_MS
+			)
+		// Added before the page has its database, as a restored window would.
+		for (const name of ['x', 'y']) await top.evaluate(addPane(name))
+		for (const name of ['x', 'y']) {
+			await paneSees(name, 'the host mode', 'mode', mode)
+			await paneSees(name, 'sync live', 'status', 'live')
+			await paneSees(name, 'hydration', 'count', 50)
+			await paneSees(name, 'one-shot', 'oneshot', 50)
+			await paneSees(name, 'a query error', 'badquery', 'error')
+		}
+		await top.evaluate(`window.__upstream('insert')`)
+		await top.sees('commit', 'count', 51)
+		for (const name of ['x', 'y']) await paneSees(name, 'commit', 'count', 51)
+
+		if (mode !== 'single') {
+			await top.evaluate(`window.__readers[0].onerror({ message: 'smoke crash' })`)
+			await top.evaluate(`window.__upstream('insert')`)
+			for (const name of ['x', 'y']) await paneSees(name, 'commit after a respawn', 'count', 52)
+			const respawned = await top.evaluate('window.__readers.length')
+			if (respawned !== 4) throw new Error(`${respawned} readers spawned, want 2 + 2`)
+		}
+
+		await top.evaluate(`document.getElementById('x').remove()`)
+		await top.evaluate(`window.__upstream('insert')`)
+		const last = mode === 'single' ? 52 : 53
+		await top.sees('commit after a pane closed', 'count', last)
+		await paneSees('y', 'commit after a pane closed', 'count', last)
+		const clients = `navigator.locks.query().then((q) =>
+			q.held.filter((l) => l.name.startsWith('ldb:client:frames-${mode}.db')).length)`
+		if ((await top.resolve(clients)) !== 1) throw new Error('the closed pane still holds its lock')
+		const spawned = await top.evaluate(`${frame('y')}.__readers.length`)
+		const wasm = (await events('y')).some((e) => e[0] === 'writer-wasm')
+		if (spawned || wasm) throw new Error('a pane started workers')
+
+		// A pane from another deploy is refused, not served the wrong file.
+		await top.evaluate(addPane('z', 2))
+		await paneSees('z', 'refusal', 'status', 'unsupported')
+	} finally {
+		await closeAll()
 	}
 }
 
@@ -446,15 +565,21 @@ try {
 			await page.close()
 			await sleep(200)
 		}
-		// 'single' holds the file exclusively: no second tab.
-		if (mode === 'single') continue
-		const t0 = Date.now()
-		try {
-			await runTabs(mode)
-			console.log(`SMOKE PASS [${mode}/tabs] (${((Date.now() - t0) / 1000).toFixed(1)}s)`)
-		} catch (err) {
-			failed = true
-			console.error(`SMOKE FAIL [${mode}/tabs]: ${err.message}`)
+		const MULTI_TAB = [
+			// 'single' holds the file exclusively: no second tab on one version.
+			...(mode === 'single' ? [] : [{ name: 'tabs', run: runTabs }]),
+			{ name: 'versions', run: runVersions },
+			{ name: 'panes', run: runPanes },
+		]
+		for (const sc of MULTI_TAB) {
+			const t0 = Date.now()
+			try {
+				await sc.run(mode)
+				console.log(`SMOKE PASS [${mode}/${sc.name}] (${((Date.now() - t0) / 1000).toFixed(1)}s)`)
+			} catch (err) {
+				failed = true
+				console.error(`SMOKE FAIL [${mode}/${sc.name}]: ${err.message}`)
+			}
 		}
 	}
 } finally {

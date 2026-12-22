@@ -48,7 +48,7 @@ const project = new LocalDb(
 		);`,
 		schemaVersion: 1,
 		sync: { transport: 'fake', options: { tables: ['link'] } },
-		attach: [{ alias: 'tenant', dbName: TENANT_DB }],
+		attach: [{ alias: 'tenant', dbName: TENANT_DB, schemaVersion: 1 }],
 		readers: 2,
 		attachReaders: 1,
 		...(readMode ? { readMode } : {}),

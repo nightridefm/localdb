@@ -15,7 +15,7 @@
 //              second tab.
 //
 // The DB is a disposable sync cache: synchronous=OFF, journal in memory.
-// Corruption or schema-version mismatch -> drop user tables, resync.
+// A new schema version starts on a new file and syncs it from scratch.
 
 import type { ModelMeta } from '../types.ts'
 
@@ -137,7 +137,7 @@ export function wrapJsonSql(sql: string, names: string[], hints: EmbedHints = NO
  *   (idxStr `L<col>`) and MATCH (`m`) otherwise reads as a table scan
  *   and fires on every search subscription. An UNconstrained vtab scan
  *   (empty idxStr) still flags.
- * - sqlite_* / _ldb_* internals.
+ * - sqlite_* internals.
  */
 export function isUnindexedScan(detail: string): boolean {
 	return (
@@ -145,8 +145,7 @@ export function isUnindexedScan(detail: string): boolean {
 		!detail.includes('USING INDEX') &&
 		!detail.includes('USING COVERING INDEX') &&
 		!/VIRTUAL TABLE INDEX \d+:./.test(detail) &&
-		!detail.includes('sqlite_') &&
-		!detail.includes('_ldb_')
+		!detail.includes('sqlite_')
 	)
 }
 
@@ -255,8 +254,6 @@ export type Engine = {
 	tablesRead: (sql: string) => Set<string>
 	/** Bounded row estimate: exact up to `cap`, cap+1 beyond. Advisor triage. */
 	approxRows: (table: string, cap?: number) => number
-	/** Drop every non-_ldb_ table (schema-version wipe). Caller re-applies DDL. */
-	dropUserTables: () => void
 	/** True in baton mode: every db operation needs acquire()..release(). */
 	baton: boolean
 	/**
@@ -815,16 +812,6 @@ export async function openEngine(opts: {
 		setupConnection(db)
 	}
 
-	function dropUserTables(): void {
-		const names = db.selectValues(
-			`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE '\\_ldb\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite_%'`
-		)
-		for (const n of names) db.exec(`DROP TABLE IF EXISTS "${String(n).replaceAll('"', '""')}"`)
-		deps.clear()
-		wrappedCache.clear()
-		clearStmtCache()
-	}
-
 	return {
 		get db() {
 			return db
@@ -869,7 +856,6 @@ export async function openEngine(opts: {
 		explainPlan,
 		tablesRead,
 		approxRows,
-		dropUserTables,
 		reopen,
 		close: () => {
 			clearStmtCache()

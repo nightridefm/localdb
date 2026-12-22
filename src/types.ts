@@ -96,8 +96,10 @@ export type AttachDef = {
 	 * `alias.table`. Must be a bare identifier, and not 'main' or 'temp'.
 	 */
 	alias: string
-	/** The attached database's OPFS file name (its own LocalDbConfig.dbName). */
+	/** The attached database's name (its own LocalDbConfig.dbName). */
 	dbName: string
+	/** Its own LocalDbConfig.schemaVersion: together they name the file. */
+	schemaVersion: number
 	/**
 	 * Model metadata for the ATTACHED db's tables, so its boolean and JSON
 	 * columns are delivered typed rather than as raw 1/0 and JSON text.
@@ -109,14 +111,15 @@ export type AttachDef = {
 }
 
 export type LocalDbConfig = {
-	/** OPFS database file name, e.g. 'app.db'. */
+	/** Database name, e.g. 'app.db'. The OPFS file is `<dbName>@v<schemaVersion>`. */
 	dbName: string
 	/** DDL to apply on a fresh database (CREATE TABLE / CREATE INDEX ...). */
 	schemaSql: string
 	/**
-	 * Bump to invalidate the local cache wholesale: on mismatch with the
-	 * stored version the file is wiped and the transport syncs it again. The local
-	 * DB is a disposable cache - this must always be safe.
+	 * Bump when schemaSql changes incompatibly: each version has its own
+	 * file, which the transport syncs from scratch. Tabs still on another
+	 * version keep theirs, and it is deleted once none is open. The local DB
+	 * is a disposable cache - this must always be safe.
 	 */
 	schemaVersion: number
 	/**
@@ -306,9 +309,13 @@ export type SyncStatus =
 	 *                      by another tab (SAHPool handles are exclusive)
 	 *   'worker-failed'  - the worker itself died before/at boot (wasm
 	 *                      load failure, CSP, OOM)
+	 * Remote clients only (see LocalDb's `remote`):
+	 *   'host-mismatch'  - the top-level document runs another version or
+	 *                      config of this database; reload it
+	 *   'host-closed'    - the host LocalDb was destroyed
 	 */
 	| {
 			state: 'unsupported'
-			reason: 'no-opfs' | 'storage-failed' | 'worker-failed'
+			reason: 'no-opfs' | 'storage-failed' | 'worker-failed' | 'host-mismatch' | 'host-closed'
 			error?: string
 	  }

@@ -91,7 +91,7 @@ import { models, ddlFor } from './gen/models.ts';
 const db = new LocalDb(
   {
     dbName: 'app.db',
-    schemaVersion: 3, // bump to wipe + resync
+    schemaVersion: 3, // bump to start a fresh file + resync
     schemaSql:
       ddlFor('artist', 'track') +
       `CREATE INDEX IF NOT EXISTS idx_track_artist ON track(artist_id);`,
@@ -172,9 +172,9 @@ All fields of `LocalDbConfig` (full doc comments in `src/types.ts`):
 
 | Field                 | Default          | Purpose |
 | --------------------- | ---------------- | ------- |
-| `dbName`              | required         | OPFS file name. |
+| `dbName`              | required         | Database name; the OPFS file is `<dbName>@v<schemaVersion>`. |
 | `schemaSql`           | required         | DDL applied to the database. |
-| `schemaVersion`       | required         | Bump to wipe the cache and resync. |
+| `schemaVersion`       | required         | Bump to start a fresh file and resync. Open tabs on another version keep theirs. |
 | `sync`                | required         | `{ transport, options }`: the registered sync transport and its options. |
 | `models`              | -                | Model metadata for typed delivery. |
 | `fts`                 | -                | FTS5 trigram mirrors to maintain. |
@@ -206,6 +206,37 @@ leader tab's writer calls its factory with a context and the config's
 `start()` and `stop()` follow leadership and pausing; `command(payload)`
 receives `LocalDb.syncCommand`. The transport writes values in their
 stored form (below).
+
+### Frames (several panes in one window)
+
+Same-origin iframes can run on the top-level document's workers instead of
+starting their own. In the window, serve each database; in every document,
+use the window's when there is one:
+
+```ts
+// top-level document
+const db = new LocalDb(config, workers);
+const stop = serveFrames(db); // call stop() when db is destroyed
+
+// frame
+const remote = framePort(config.dbName); // null in a top-level document
+const db = new LocalDb(config, remote ? { remote } : workers());
+```
+
+A remote client behaves like any other `LocalDb`: live queries, one-shots,
+deltas and sync status are the same, and a query several panes share runs
+once per commit. `pauseSync`, `resumeSync` and `syncCommand` act on the
+window's writer, so they affect every pane.
+
+- Only connect to a host that outlives the client: a frame to its top-level
+  document. A popped-out window is its own host.
+- Both sides must use the same database name, `schemaVersion`, `schemaSql`,
+  `models`, `attach`, `attachReaders`, `fts` and read settings. Otherwise the
+  client gets a terminal `unsupported` status with reason `host-mismatch`:
+  reload the window. Reason `host-closed` means the window destroyed its
+  `LocalDb`.
+- Without `framePort`/`serveFrames`: pass one end of a `MessageChannel` as
+  `remote` and give the other to `db.accept(port)`.
 
 ### Other exports
 
@@ -245,8 +276,9 @@ stored form (below).
   scores the best word window, for ranking; `search_similarity(query, text)`
   requires every query word to match, for filters (adding a word only
   narrows the result).
-- **Cross-database joins:** with `attach: [{ alias: 'tenant', dbName: 'tenant.db' }]`,
-  name the alias in the SQL (`JOIN tenant.standard_line s ...`). Not
+- **Cross-database joins:** with
+  `attach: [{ alias: 'tenant', dbName: 'tenant.db', schemaVersion: 3 }]` (the
+  version the tenant database's own `LocalDb` uses), name the alias in the SQL (`JOIN tenant.standard_line s ...`). Not
   available in `single` mode, and not transactional across files.
 
 ## How it works

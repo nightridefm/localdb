@@ -44,6 +44,27 @@ export type ToReader =
 	 */
 	| { t: 'query'; queries: Array<{ id: number; sql: string; params?: QuerySpec['params'] }> }
 	| { t: 'visibility'; hidden: boolean }
+	/**
+	 * Serve one remote client (a LocalDb in a frame) on the transferred
+	 * MessagePort, until the Web Lock its document holds is released.
+	 */
+	| { t: 'r-port'; lock: string }
+
+// Control port between a host LocalDb and one remote client. Results never
+// take it: they go from the read service to the client's own ports.
+export type ToHost =
+	| { t: 'connect'; config: Record<string, string>; lock: string }
+	/** Sync controls, forwarded to the host's writer. */
+	| { t: 'pause' }
+	| { t: 'resume' }
+	| { t: 'sync-command'; payload: unknown }
+export type FromHost =
+	/** A ready pool: one transferred MessagePort per member, in pool order. */
+	| { t: 'ports'; connMode: 'multi' | 'baton' | 'single'; wide: number }
+	/** The host's pool went away; same meaning as LocalDb.repool. */
+	| { t: 'repool'; error: string | null; next: 'now' | 'later' }
+	/** Every status of the host, terminal ones included. */
+	| { t: 'status'; status: SyncStatus }
 
 // read service -> main. `results` buffers are transferred, not cloned.
 export type AnalyzeEntry = {
@@ -100,6 +121,8 @@ export type WriterInit = {
 	dbName: string
 	schemaSql: string
 	schemaVersion: number
+	/** LocalDbConfig.dbName, without the version (`dbName` here is the file). */
+	baseName: string
 	/** See LocalDbConfig.readMode (writer hosts reads in single mode). */
 	readMode?: 'fence' | 'seqlock'
 	/** See LocalDbConfig.advise. */
@@ -120,10 +143,16 @@ export type WriterInit = {
 
 // writer worker -> main
 export type FromWriter =
-	| { t: 'ready'; wiped: boolean; connMode: 'multi' | 'baton' | 'single' }
+	| { t: 'ready'; connMode: 'multi' | 'baton' | 'single' }
 	| { t: 'status'; status: SyncStatus }
 	| { t: 'commit'; notice: CommitNotice }
 	| { t: 'error'; error: string }
+
+/**
+ * The database file of one schema version. Every lock and channel below is
+ * named after it, so tabs on different app versions never share anything.
+ */
+export const dbFileName = (dbName: string, schemaVersion: number) => `${dbName}@v${schemaVersion}`
 
 /** BroadcastChannel name carrying CommitNotice from writer to readers. */
 export const commitChannel = (dbName: string) => `ldb:commits:${dbName}`
@@ -136,6 +165,9 @@ export const writerLockName = (dbName: string) => `ldb:writer:${dbName}`
 
 /** Shared lock each tab holds WHILE VISIBLE - the leader's pause census. */
 export const visibleLockName = (dbName: string) => `ldb:visible:${dbName}`
+
+/** Held by a remote client's document for as long as it lives. */
+export const clientLockName = (dbName: string, id: string) => `ldb:client:${dbName}:${id}`
 
 /** BroadcastChannel poked on any tab's visibility change (census recheck). */
 export const visChannel = (dbName: string) => `ldb:vis:${dbName}`
@@ -181,14 +213,12 @@ export function queryKey(
 	// delta changes the PAYLOAD FORMAT, so it must split the key - the same
 	// SQL subscribed plain and in delta mode are different subscriptions.
 	// Scheduling options (priority, minIntervalMs) deliberately do not split.
-	const d = opts?.delta ? `:d${opts.deltaKey ?? 'id'}` : ''
-	// Length is mixed in alongside the 32-bit hash: a hash collision between
-	// two DIFFERENT queries would silently merge their subscriptions and
-	// serve one's rows to the other's consumers - wrong data with no error.
-	// Two same-length collisions are far less likely than a bare hash clash,
-	// and the key stays short.
-	const p = params?.length ? JSON.stringify(params) : ''
-	return `${hashString(sql).toString(36)}${sql.length.toString(36)}:${p ? hashString(p).toString(36) + p.length.toString(36) : '0'}${d}`
+	const d = opts?.delta ? JSON.stringify(opts.deltaKey ?? 'id') : ''
+	// The full text, not a hash: a collision between two DIFFERENT queries
+	// would silently merge their subscriptions and serve one's rows to the
+	// other's consumers - wrong data with no error. The JSON parts come
+	// first because they delimit themselves; the SQL could contain anything.
+	return `${params?.length ? JSON.stringify(params) : '[]'}${d} ${sql}`
 }
 
 /**

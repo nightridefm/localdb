@@ -45,7 +45,7 @@ function harness(cfg: Partial<LocalDbConfig>) {
 			},
 		}
 	)
-	writer.deliver({ t: 'ready', wiped: false, connMode: 'multi' } as unknown as FromReader)
+	writer.deliver({ t: 'ready', connMode: 'multi' } as unknown as FromReader)
 	for (const r of readers) r.deliver({ t: 'r-ready' })
 	return { db, writer, readers }
 }

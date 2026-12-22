@@ -80,23 +80,12 @@ onmessage = async (ev: MessageEvent<ToReader>) => {
 				return bc
 			})
 			post({ t: 'r-ready' })
-		} else if (m.t === 'subscribe') {
-			await svc!.subscribe(m.key, m.spec)
-		} else if (m.t === 'visibility') {
-			svc?.setHidden(m.hidden)
-		} else if (m.t === 'unsubscribe') {
-			svc!.unsubscribe(m.key)
-		} else if (m.t === 'query') {
-			await svc!.oneShot(m.queries)
-		} else if (m.t === 'analyze') {
-			await svc!.analyze(m.id, m.queries)
+		} else if (m.t === 'r-port') {
+			svc!.connect(ev.ports[0]!, m.lock)
+		} else {
+			await svc!.receive(m)
 		}
 	} catch (err) {
-		if (m.t === 'query') {
-			post({
-				t: 'r-query-results',
-				results: m.queries.map((q) => ({ id: q.id, error: String(err) })),
-			})
-		} else post({ t: 'r-error', error: String(err) })
+		post({ t: 'r-error', error: String(err) })
 	}
 }

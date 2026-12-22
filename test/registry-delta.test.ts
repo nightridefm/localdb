@@ -8,10 +8,12 @@ import { QueryRegistry } from '../src/worker/registry.ts'
 
 const enc = new TextEncoder()
 const reg = new QueryRegistry()
+const page = { post: () => {} }
 
 // --- full (non-delta) path: recordRun with engine-computed hash ---
 {
-	const e = reg.subscribe('kq', { sql: 'SELECT 1' }, new Set(['t']))
+	const e = reg.subscribe('kq', { sql: 'SELECT 1' }, page)
+	e.dirty = false // cleared by ReadService before each read
 	const payload = enc.encode('[{"a":1}]')
 	const h1 = hashBytes(payload)
 	// engine: prevHash null on first run -> bytes shipped
@@ -51,7 +53,8 @@ type Doc = { k: string[] | null; c: Record<string, unknown> }
 const parse = (b: Uint8Array): Doc => JSON.parse(dec.decode(b)) as Doc
 
 {
-	const e = reg.subscribe('kd', { sql: 'SELECT 2', delta: true }, new Set(['t']))
+	const e = reg.subscribe('kd', { sql: 'SELECT 2', delta: true }, page)
+	e.dirty = false
 	const d1: Array<[string, string]> = [
 		['a', '{"id":"a","v":1}'],
 		['b', '{"id":"b","v":2}'],

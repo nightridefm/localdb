@@ -1,4 +1,5 @@
-export { LocalDb } from './client/LocalDb.ts'
+export { LocalDb, type LocalWorkers, type RemoteSource } from './client/LocalDb.ts'
+export { framePort, serveFrames } from './client/frames.ts'
 export { bindModels, jsonBool, ftsName, validateModels, validateAttach } from './sql.ts'
 export { queryKey, hashString } from './protocol.ts'
 export {

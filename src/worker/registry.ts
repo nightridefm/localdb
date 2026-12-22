@@ -10,24 +10,31 @@
 // result hash) for gcTimeMs after the last unsubscribe so a remount gets an
 // instant "unchanged" verdict, then drop out entirely.
 
-import type { QueryKey } from '../protocol.ts'
+import type { FromReader, QueryKey } from '../protocol.ts'
 import type { QuerySpec } from '../types.ts'
 
 import { hashString } from '../protocol.ts'
 
 const encoder = new TextEncoder()
 
+/**
+ * One client of a read service: the worker's own page, or a remote client's
+ * MessagePort. A client counts its own listeners, so per key it is either
+ * subscribed or not.
+ */
+export type Channel = { post: (m: FromReader, transfer?: Transferable[]) => void }
+
 export type RegistryEntry = {
 	key: QueryKey
 	spec: QuerySpec
 	/** Tables this query reads. Empty set = unknown = depends on everything. */
 	deps: Set<string>
-	subscribers: number
+	subscribers: Set<Channel>
 	dirty: boolean
 	lastRunAt: number
 	lastHash: number
 	version: number
-	/** Set when subscribers hit 0; entry is dropped once now > gcAt. */
+	/** Set when the last subscriber leaves; entry is dropped once now > gcAt. */
 	gcAt: number | null
 	/** Delta mode: per-row content hashes from the last run, keyed by deltaKey. */
 	rowHashes: Map<string, number> | null
@@ -52,20 +59,21 @@ export class QueryRegistry {
 	/** Entries with unknown deps - dirtied by EVERY commit. */
 	private unknownDeps = new Set<QueryKey>()
 
-	subscribe(key: QueryKey, spec: QuerySpec, deps: Set<string>): RegistryEntry {
+	/** A new entry has unknown deps (every commit dirties it) until setDeps. */
+	subscribe(key: QueryKey, spec: QuerySpec, channel: Channel): RegistryEntry {
 		let e = this.entries.get(key)
 		if (e) {
-			e.subscribers++
+			e.subscribers.add(channel)
 			e.gcAt = null
 			return e
 		}
 		e = {
 			key,
 			spec,
-			deps,
-			subscribers: 1,
+			deps: new Set(),
+			subscribers: new Set([channel]),
 			dirty: true, // ReadService.subscribe runs a tick right away
-			lastRunAt: 0,
+			lastRunAt: -Infinity, // minIntervalMs never delays the first run
 			lastHash: 0,
 			version: 0,
 			gcAt: null,
@@ -73,20 +81,32 @@ export class QueryRegistry {
 			orderHash: 0,
 		}
 		this.entries.set(key, e)
-		if (deps.size === 0) this.unknownDeps.add(key)
-		for (const t of deps) {
-			let s = this.byTable.get(t)
-			if (!s) this.byTable.set(t, (s = new Set()))
-			s.add(key)
-		}
+		this.unknownDeps.add(key)
 		return e
 	}
 
-	unsubscribe(key: QueryKey, now: number): void {
+	/** Index an entry by the tables it reads. Empty = still unknown. */
+	setDeps(e: RegistryEntry, deps: Set<string>): void {
+		// The entry may have been dropped while its deps were extracted.
+		if (deps.size === 0 || this.entries.get(e.key) !== e) return
+		e.deps = deps
+		this.unknownDeps.delete(e.key)
+		for (const t of deps) {
+			let s = this.byTable.get(t)
+			if (!s) this.byTable.set(t, (s = new Set()))
+			s.add(e.key)
+		}
+	}
+
+	unsubscribe(key: QueryKey, channel: Channel, now: number): void {
 		const e = this.entries.get(key)
-		if (!e) return
-		e.subscribers = Math.max(0, e.subscribers - 1)
-		if (e.subscribers === 0) e.gcAt = now + (e.spec.gcTimeMs ?? DEFAULT_GC_MS)
+		if (!e?.subscribers.delete(channel)) return
+		if (e.subscribers.size === 0) e.gcAt = now + (e.spec.gcTimeMs ?? DEFAULT_GC_MS)
+	}
+
+	/** A client is gone: unsubscribe everything it had. */
+	dropChannel(channel: Channel, now: number): void {
+		for (const key of this.entries.keys()) this.unsubscribe(key, channel, now)
 	}
 
 	get(key: QueryKey): RegistryEntry | undefined {
@@ -125,18 +145,28 @@ export class QueryRegistry {
 	due(now: number): RegistryEntry[] {
 		// Two-bucket partition instead of collect-then-sort: the lane is a
 		// binary flag, so a comparison sort is strictly more work than
-		// appending to one of two lists. runTickInner calls this twice per
-		// tick (once to run, once to decide whether to reschedule).
+		// appending to one of two lists.
 		const visible: RegistryEntry[] = []
 		let background: RegistryEntry[] | null = null
 		for (const e of this.entries.values()) {
-			if (!e.dirty || e.subscribers === 0) continue
+			if (!e.dirty || e.subscribers.size === 0) continue
 			if (now - e.lastRunAt < (e.spec.minIntervalMs ?? 0)) continue
 			if (e.spec.priority === 'background') (background ??= []).push(e)
 			else visible.push(e)
 		}
 		if (background) visible.push(...background)
 		return visible
+	}
+
+	/** Ms until the next dirty entry is due (0 = now), null when none is dirty. */
+	nextDueIn(now: number): number | null {
+		let next: number | null = null
+		for (const e of this.entries.values()) {
+			if (!e.dirty || e.subscribers.size === 0) continue
+			const wait = Math.max(0, (e.spec.minIntervalMs ?? 0) - (now - e.lastRunAt))
+			if (next === null || wait < next) next = wait
+		}
+		return next
 	}
 
 	/** Drop zero-subscriber entries past their gc deadline. */
@@ -151,7 +181,8 @@ export class QueryRegistry {
 	}
 
 	/**
-	 * Record a run. The hash was computed by the engine over the result
+	 * Record a run. The caller cleared `dirty` before reading, so a commit
+	 * that landed since has set it again and it must stay set. The hash was computed by the engine over the result
 	 * bytes IN the wasm heap (execJsonHashed), and `json` is null exactly
 	 * when that hash matched the previous run - the unchanged path costs no
 	 * copy, no string, no allocation at all.
@@ -163,7 +194,6 @@ export class QueryRegistry {
 		commitSeq: number,
 		now: number
 	): RunOutcome {
-		e.dirty = false
 		e.lastRunAt = now
 		if (hash === e.lastHash && e.version > 0) {
 			return { key: e.key, version: e.version, commitSeq }
@@ -201,7 +231,6 @@ export class QueryRegistry {
 		commitSeq: number,
 		now: number
 	): RunOutcome & { delta?: boolean } {
-		e.dirty = false
 		e.lastRunAt = now
 		if ((e.rowHashes ?? null) !== prevAtRun) {
 			// A subscribe() reset replaced the hash map between the query run

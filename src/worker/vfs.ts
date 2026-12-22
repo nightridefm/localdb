@@ -14,6 +14,8 @@
 //     pre-opened asynchronously in init.
 //   - The DB is a disposable sync cache; durability is not a goal.
 
+import { writerLockName } from '../protocol.ts'
+
 type Sqlite3 = {
 	capi: Record<string, number> & {
 		sqlite3_vfs_find: (name: string) => number
@@ -341,6 +343,44 @@ export async function opfsAvailable(): Promise<boolean> {
 		return true
 	} catch {
 		return false
+	}
+}
+
+/**
+ * Delete the files other schema versions of `baseName` left behind (and the
+ * unversioned `baseName` itself), except any a tab still uses. A live tab's
+ * writer, leading or not, implies someone holds that file's writer lock, so
+ * getting the lock proves the file is unused, and holding it keeps a
+ * booting tab from leading on the file while it goes.
+ */
+export async function deleteOtherVersions(baseName: string, ownFile: string): Promise<void> {
+	// SAHPool ('single' mode) keeps each database in a directory instead.
+	for (const prefix of ['', '.ldb-']) {
+		const segs = `${prefix}${baseName}`.split('/').filter(Boolean)
+		const leaf = segs.pop()!
+		let dir = await navigator.storage.getDirectory()
+		try {
+			for (const s of segs) dir = await dir.getDirectoryHandle(s)
+		} catch {
+			continue // never created
+		}
+		const names: string[] = []
+		const keys = (dir as unknown as { keys: () => AsyncIterable<string> }).keys()
+		for await (const name of keys) if (name.startsWith(leaf)) names.push(name)
+		for (const name of names) {
+			const version = name.slice(leaf.length)
+			const file = baseName + version
+			if (file === ownFile || !/^(@v-?[\d.]+)?$/.test(version)) continue
+			await navigator.locks.request(writerLockName(file), { ifAvailable: true }, async (lock) => {
+				if (!lock) return
+				try {
+					await dir.removeEntry(name, { recursive: true })
+					console.info(`[localdb] ${file}: deleted (unused schema version)`)
+				} catch {
+					// A handle is still open somewhere; the next leader retries.
+				}
+			})
+		}
 	}
 }
 

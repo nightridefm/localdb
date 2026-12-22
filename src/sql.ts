@@ -141,6 +141,11 @@ export function validateAttach(attach: readonly AttachDef[], ownDbName: string):
 		if (seenAlias.has(lower)) throw new Error(`localdb attach: duplicate alias '${a.alias}'`)
 		seenAlias.add(lower)
 		if (!a.dbName) throw new Error(`localdb attach: alias '${a.alias}' has no dbName`)
+		if (!Number.isFinite(a.schemaVersion)) {
+			throw new Error(
+				`localdb attach: alias '${a.alias}' needs the schemaVersion of '${a.dbName}' (its own LocalDbConfig.schemaVersion)`
+			)
+		}
 		if (a.dbName === ownDbName) {
 			throw new Error(
 				`localdb attach: alias '${a.alias}' points at this database's own file ('${ownDbName}')`

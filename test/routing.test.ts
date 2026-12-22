@@ -75,11 +75,11 @@ function harness(
 }
 
 function bootReady(h: Harness, connMode: 'multi' | 'baton' | 'single'): void {
-	h.writer.deliver({ t: 'ready', wiped: false, connMode } as unknown as FromReader)
+	h.writer.deliver({ t: 'ready', connMode } as unknown as FromReader)
 	if (connMode !== 'single') for (const r of h.readers) r.deliver({ t: 'r-ready' })
 }
 
-const ATTACH = [{ alias: 'tenant', dbName: 'tenant.db' }]
+const ATTACH = [{ alias: 'tenant', dbName: 'tenant.db', schemaVersion: 1 }]
 const tick = () => new Promise((r) => setTimeout(r, 0))
 
 /** Reader indexes that received a subscribe for each of `sqls`. */
@@ -130,7 +130,9 @@ console.log('r-init: attach reaches exactly the first K readers ok')
 // ── r-init carries the MERGED models, writer keeps its own ──────────────
 {
 	const h = harness({
-		attach: [{ alias: 'tenant', dbName: 'tenant.db', models: { Upload: model() } }],
+		attach: [
+			{ alias: 'tenant', dbName: 'tenant.db', schemaVersion: 1, models: { Upload: model() } },
+		],
 		models: { Link: model() },
 	})
 	const init = h.readers[0]!.sent.find((m) => m.t === 'r-init')!
