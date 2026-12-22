@@ -434,10 +434,12 @@ async function runVersions(mode) {
 async function runPanes(mode) {
 	const { open, closeAll } = tabOpener(mode)
 	const addPane = (name, v = 1) => `(() => {
+		if (!location.host || !document.body) return false
 		const f = document.createElement('iframe')
 		f.id = '${name}'
 		f.src = '/smoke/?mode=${mode}&tab=${name}&db=frames-${mode}.db&v=${v}'
 		document.body.append(f)
+		return true
 	})()`
 	const frame = (name) => `document.getElementById('${name}').contentWindow`
 	try {
@@ -453,8 +455,11 @@ async function runPanes(mode) {
 				`pane ${name}: ${what}`,
 				STEP_TIMEOUT_MS
 			)
-		// Added before the page has its database, as a restored window would.
-		for (const name of ['x', 'y']) await top.evaluate(addPane(name))
+		// Added as soon as the page has a body (navigation resolves before it
+		// does), so usually before its database, as a restored window would.
+		const add = (name, v) =>
+			waitFor(() => top.evaluate(addPane(name, v)), `pane ${name} added`, STEP_TIMEOUT_MS)
+		for (const name of ['x', 'y']) await add(name)
 		for (const name of ['x', 'y']) {
 			await paneSees(name, 'the host mode', 'mode', mode)
 			await paneSees(name, 'sync live', 'status', 'live')
@@ -487,7 +492,7 @@ async function runPanes(mode) {
 		if (spawned || wasm) throw new Error('a pane started workers')
 
 		// A pane from another deploy is refused, not served the wrong file.
-		await top.evaluate(addPane('z', 2))
+		await add('z', 2)
 		await paneSees('z', 'refusal', 'status', 'unsupported')
 	} finally {
 		await closeAll()
