@@ -272,14 +272,15 @@ export type Engine = {
 }
 
 /**
- * Start fetching + compiling the sqlite-wasm module without opening a
- * database. Reader workers call this at load time so the wasm work
- * overlaps the writer's OPFS probe, engine open and schema init instead of
- * starting only once r-init arrives. Idempotent (ensureModule caches), and
- * failures are ignored here - the real open reports them properly.
+ * Fetch + compile the sqlite-wasm module without opening a database.
+ * Reader workers call this at load time so the wasm work overlaps the
+ * writer's OPFS probe, engine open and schema init instead of starting only
+ * once r-init arrives; the writer awaits it so its open does not hold the
+ * fence through the load. Idempotent (ensureModule caches). Never rejects:
+ * the real open retries the load and reports a failure properly.
  */
-export function warmModule(): void {
-	void ensureModule().catch(() => {})
+export async function warmModule(): Promise<void> {
+	await ensureModule().catch(() => {})
 }
 
 /**

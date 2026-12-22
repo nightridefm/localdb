@@ -16,7 +16,7 @@ import { ReadService } from './read-service.ts'
 // connection mode, so start the sqlite-wasm fetch/compile immediately:
 // it overlaps the writer's OPFS probe + engine open + schema init instead
 // of serializing after r-init.
-warmModule()
+void warmModule()
 
 const post: (m: FromReader, transfer?: Transferable[]) => void = (m, transfer) =>
 	(postMessage as (m: unknown, t?: Transferable[]) => void)(m, transfer)

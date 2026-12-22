@@ -24,7 +24,7 @@ import {
 	type SyncTransport,
 	type TransportDb,
 } from '../sync/transport.ts'
-import { openEngine, resolveConnMode, type Engine, type Sqlite3Stmt } from './engine.ts'
+import { openEngine, resolveConnMode, warmModule, type Engine, type Sqlite3Stmt } from './engine.ts'
 import { withWriteFence } from './fence.ts'
 import { ReadService } from './read-service.ts'
 import { opfsAvailable } from './vfs.ts'
@@ -327,27 +327,22 @@ async function init(config: WriterInit) {
 	)
 	fence = fenceName(config.dbName)
 	try {
-		if (connMode === 'baton') {
-			// The DB open reads the header through the handle - take the write
-			// fence for the open itself, then release the handle until the next
-			// write window.
-			await withWriteFence(fence, async () => {
-				engine = await openEngine({
-					dbName: config.dbName,
-					role: 'writer',
-					connMode,
-					models: config.models,
-				})
-				engine.release()
-			})
-		} else {
+		// Load the wasm module first: the exclusive fence blocks every tab's
+		// reads and commits, so it must not span a fetch and compile.
+		await warmModule()
+		// The open reads the header and schema pages, and another tab's writer
+		// may be committing to the same file: a torn read fails the open with
+		// SQLITE_CORRUPT. In baton mode the fence also makes the exclusive
+		// handle available, released here until the next write window.
+		await withWriteFence(fence, async () => {
 			engine = await openEngine({
 				dbName: config.dbName,
 				role: 'writer',
 				connMode,
 				models: config.models,
 			})
-		}
+			engine.release()
+		})
 	} catch (err) {
 		post({
 			t: 'status',

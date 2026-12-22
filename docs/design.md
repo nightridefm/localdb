@@ -69,9 +69,11 @@ exists so a reader never walks a half-written B-tree, which would return
 silently wrong rows or `SQLITE_CORRUPT`. Web Locks queue fairly, so reads
 cannot starve the writer. Measured overhead is about 0.05 ms per read.
 
-Reader boot and dependency extraction take the fence too: an unfenced
-prepare can read a schema page mid-commit, and in fence mode nothing
-repairs a poisoned pager.
+Reader boot, the writer's open and dependency extraction take the fence
+too: an unfenced open or prepare can read a schema page mid-commit (from
+another tab's writer, for the writer's open), and in fence mode nothing
+repairs a poisoned pager. The writer loads the wasm module before taking
+the fence, so a booting tab does not stall the others for the download.
 
 ## Write path: sync transports
 
