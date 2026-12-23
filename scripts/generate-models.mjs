@@ -84,7 +84,9 @@ let skipped = 0
 for (const model of dmmf.datamodel.models) {
 	const table = model.dbName ?? model.name
 	const scalarFields = model.fields.filter((f) => f.kind === 'scalar' || f.kind === 'enum')
-	const pk = model.primaryKey?.fields ?? model.fields.filter((f) => f.isId).map((f) => f.name)
+	const pkFields = model.primaryKey?.fields ?? model.fields.filter((f) => f.isId).map((f) => f.name)
+	// Prisma lists field names; everything here is in column names (@map).
+	const pk = pkFields.map((name) => model.fields.find((f) => f.name === name)?.dbName ?? name)
 	if (pk.length === 0) {
 		skipped++
 		continue // un-keyed models are not syncable

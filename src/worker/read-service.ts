@@ -107,8 +107,8 @@ export class ReadService {
 	}
 
 	/**
-	 * Reads outside the query path: prepare-time dependency extraction and
-	 * the advisor's probes. In fence mode they take the fence like any read.
+	 * Reads outside the query path: analyze's dependency extraction and the
+	 * advisor's probes. In fence mode they take the fence like any read.
 	 * An unfenced prepare can walk a schema page mid-commit (the index
 	 * rebuild after hydration rewrites sqlite_schema), and a torn walk can
 	 * poison the pager - which fence mode, unlike seqlock, never repairs by
@@ -134,8 +134,28 @@ export class ReadService {
 	 */
 	onCommit(notice: CommitNotice, origin?: string): void {
 		if (origin === undefined) this.commitSeq = notice.seq
+		if (notice.reset) {
+			void this.reopen()
+			return
+		}
 		const tables = origin === undefined ? notice.tables : notice.tables.map((t) => `${origin}.${t}`)
 		if (this.registry.markDirty(tables) > 0) this.scheduleTick()
+	}
+
+	/**
+	 * A database file was emptied and started over. This connection may have
+	 * cached pages of the broken file, which SQLite would keep if the new
+	 * file's change counter happens to match, so it starts over too.
+	 */
+	private async reopen(): Promise<void> {
+		try {
+			await this.withReadDb(() => this.engine.reopen())
+		} catch (err) {
+			this.own.post({ t: 'r-failed', error: String(err) })
+			return
+		}
+		this.registry.markAllDirty()
+		this.scheduleTick()
 	}
 
 	/**
@@ -154,8 +174,6 @@ export class ReadService {
 
 	async subscribe(key: string, spec: QuerySpec, channel = this.own): Promise<void> {
 		const existing = this.registry.get(key)
-		// Registered before the first await: an unsubscribe can arrive while
-		// the deps are being extracted, and must find the entry.
 		const e = this.registry.subscribe(key, spec, channel)
 		if (existing) {
 			// (Re)attaching to a warm entry (a remount within gcTimeMs): the new
@@ -167,19 +185,11 @@ export class ReadService {
 			// document carries every row and the full key order.
 			e.dirty = true
 			e.lastRunAt = -Infinity
-			e.lastHash = 0
-			if (e.rowHashes) {
-				e.rowHashes = new Map()
-				e.orderHash = 0
-			}
-		} else {
-			try {
-				this.registry.setDeps(e, await this.metaRead(() => this.engine.tablesRead(spec.sql)))
-			} catch {
-				// The read window failed: deps stay unknown, so every commit
-				// re-runs the query.
-			}
+			this.registry.resetShipState(e)
 		}
+		// First result immediately - never wait a tick for mount. Queries
+		// mounted together share the window (see runTickInner).
+		await this.runTick()
 		if (this.opts.advise && !existing) {
 			// Row-count-aware advisories: a SCAN over a tiny table is the
 			// planner being RIGHT (probing an index costs more than reading a
@@ -192,7 +202,9 @@ export class ReadService {
 			const evaluate = () => {
 				const notes = this.engine.explainScans(spec.sql)
 				if (!notes.length) return null
-				const sizes = [...e.deps].map((t) => [t, this.engine.approxRows(t)] as const)
+				const sizes = [...this.engine.tablesRead(spec.sql)].map(
+					(t) => [t, this.engine.approxRows(t)] as const
+				)
 				if (sizes.length && sizes.every(([, n]) => n <= 50)) return null
 				const label = sizes.map(([t, n]) => `${t}${n > 200 ? '>200' : `≈${n}`}`).join(', ')
 				return notes.map((n) => `${n} [${label} rows]`)
@@ -200,8 +212,6 @@ export class ReadService {
 			const notes = await this.metaRead(evaluate)
 			if (notes) channel.post({ t: 'r-advice', key, sql: spec.sql, notes })
 		}
-		// First result immediately - never wait a tick for mount.
-		await this.runTick()
 	}
 
 	unsubscribe(key: string, channel = this.own): void {
@@ -437,8 +447,8 @@ export class ReadService {
 			clearTimeout(this.tickTimer)
 			this.tickTimer = null
 		}
-		const now = performance.now()
-		const due = this.registry.due(now) // visible lane first
+		let now = performance.now()
+		let due = this.registry.due(now) // visible lane first
 		this.registry.gc(now)
 		if (due.length === 0) return
 		const seqAtRun = this.commitSeq
@@ -459,6 +469,10 @@ export class ReadService {
 			// Cleared before the read, not after: a commit landing between the
 			// two dirties the entry again.
 			e.dirty = false
+			// Extracted in the window of the first run: queries mounted together
+			// take one fence, not one each. Until then every commit dirties the
+			// entry, and a failed extraction is tried again on the next run.
+			if (!e.deps.size) this.registry.setDeps(e, this.engine.tablesRead(e.spec.sql))
 			if (e.spec.delta) {
 				const prev = e.rowHashes
 				return {
@@ -474,11 +488,7 @@ export class ReadService {
 			}
 			return {
 				e,
-				res: this.engine.execJsonHashed(
-					e.spec.sql,
-					e.spec.params,
-					e.version > 0 ? e.lastHash : null
-				),
+				res: this.engine.execJsonHashed(e.spec.sql, e.spec.params, e.lastHash),
 			}
 		}
 
@@ -518,6 +528,10 @@ export class ReadService {
 			// encoding happen after release so the writer is never delayed by
 			// pure CPU work.
 			await this.withReadDb(() => {
+				// Again, because subscribes (and unsubscribes) arrive while this
+				// waits for the fence.
+				now = performance.now()
+				due = this.registry.due(now)
 				for (const e of due) {
 					try {
 						ran.push(runOne(e))
@@ -561,8 +575,13 @@ export class ReadService {
 		this.lastRunEndAt = performance.now()
 	}
 
-	/** A query failed: tell every client subscribed to it. */
+	/**
+	 * A query failed: tell every client subscribed to it. They show the error
+	 * until a result arrives, so the next success has to ship even if it
+	 * equals the last good one.
+	 */
 	private postError(e: RegistryEntry, err: unknown): void {
+		this.registry.resetShipState(e)
 		for (const channel of e.subscribers) {
 			channel.post({ t: 'r-error', key: e.key, error: String(err) })
 		}

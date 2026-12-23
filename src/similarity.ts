@@ -46,7 +46,8 @@ export function searchSimilarity(query: string, text: string): number {
 // Trigrams are encoded as integers (6 bits per symbol: space=0, 0-9,
 // a-z), so a trigram is an index into a 2^18 table. The trigram
 // DEFINITION is pg_trgm's: lowercase words split on non-alphanumerics,
-// each padded '  w ' - non-ASCII acts as a word boundary.
+// each padded '  w '. Trigrams with a non-ASCII letter are hashed into the
+// same table (pg_trgm hashes those too).
 //
 // These functions run once per ROW of a scan (50k rows per search
 // keystroke is normal), so the row side allocates nothing: trigrams go
@@ -95,22 +96,66 @@ function symbol(ch: number): number {
 	return -1
 }
 
+/** Per UTF-16 unit, decided on first sight: 1 = letter or digit, 2 = not. */
+let wordUnits: Uint8Array | null = null
+const WORD_CHAR = /[\p{L}\p{N}]/u
+
+/** symbol() for any char: non-ASCII letters and digits get 64 + their code. */
+function unicodeSymbol(ch: number): number {
+	if (ch < 128) return symbol(ch)
+	const known = (wordUnits ??= new Uint8Array(1 << 16))
+	if (!known[ch]) known[ch] = WORD_CHAR.test(String.fromCharCode(ch)) ? 1 : 2
+	return known[ch] === 1 ? 64 + ch : -1
+}
+
+/** Table index of three symbols: exact for ASCII, hashed otherwise. */
+function trigramIndex(a: number, b: number, c: number): number {
+	if ((a | b | c) < 64) return (a << 12) | (b << 6) | c
+	let h = Math.imul(a, 0x9e3779b1) ^ b
+	h = Math.imul(h ^ (h >>> 15), 0x85ebca6b) ^ c
+	h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35)
+	return (h ^ (h >>> 16)) & MASK
+}
+
 /**
  * Parse `s` into rowTri / wordEnd and return the word count. ASCII is
- * lowercased inline; any non-ASCII char re-runs the parse over
- * toLowerCase(), because Unicode lowercasing can produce ASCII letters
- * (KELVIN SIGN -> 'k', 'İ' -> 'i' + a combining dot) and change the
- * length.
+ * lowercased inline; any non-ASCII char sends the string through
+ * toLowerCase() and the Unicode parse instead, because Unicode lowercasing
+ * can produce ASCII letters (KELVIN SIGN -> 'k') and change the length.
  */
 function parseRow(s: string): number {
 	const n = s.length
 	for (let i = 0; i < n; i++) {
-		if (s.charCodeAt(i) >= 128) return parseLower(s.toLowerCase(), false)
+		if (s.charCodeAt(i) >= 128) return parseUnicode(s.toLowerCase())
 	}
-	return parseLower(s, true)
+	return parseAscii(s)
 }
 
-function parseLower(s: string, asciiUpper: boolean): number {
+function parseUnicode(s: string): number {
+	const n = s.length
+	rowTri = growInt32(rowTri, 2 * n + 2)
+	wordEnd = growInt32(wordEnd, n + 1)
+	let k = 0
+	let words = 0
+	// The last two symbols of the word so far; 0 is the padding space.
+	let a = 0
+	let b = 0
+	for (let i = 0; i <= n; i++) {
+		const sym = i < n ? unicodeSymbol(s.charCodeAt(i)) : -1
+		if (sym >= 0) {
+			rowTri[k++] = trigramIndex(a, b, sym)
+			a = b
+			b = sym
+		} else if (b) {
+			rowTri[k++] = trigramIndex(a, b, 0)
+			wordEnd[words++] = k
+			a = b = 0
+		}
+	}
+	return words
+}
+
+function parseAscii(s: string): number {
 	const n = s.length
 	// A word of len chars yields len + 1 trigrams, so n + n/1 bounds it.
 	rowTri = growInt32(rowTri, 2 * n + 2)
@@ -121,7 +166,7 @@ function parseLower(s: string, asciiUpper: boolean): number {
 	let inWord = false
 	for (let i = 0; i < n; i++) {
 		let ch = s.charCodeAt(i)
-		if (asciiUpper && ch >= 65 && ch <= 90) ch += 32
+		if (ch >= 65 && ch <= 90) ch += 32
 		const sym = symbol(ch)
 		if (sym < 0) {
 			if (inWord) {

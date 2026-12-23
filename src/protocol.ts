@@ -8,7 +8,10 @@
 // mode the writer worker hosts the read service on the same port - both
 // families share one onmessage.
 
-import type { CommitNotice, ModelMeta, QuerySpec, SyncStatus } from './types.ts'
+import type { ModelMeta, QuerySpec, SyncStatus } from './types.ts'
+
+/** Default of QuerySpec.gcTimeMs, on both sides of the wire. */
+export const DEFAULT_GC_MS = 30_000
 
 /** Stable key for a (sql, params) pair. */
 export type QueryKey = string
@@ -82,6 +85,8 @@ export type AnalyzeEntry = {
 
 export type FromReader =
 	| { t: 'r-ready' }
+	/** This reader cannot serve (its open failed): the client replaces the pool. */
+	| { t: 'r-failed'; error: string }
 	| {
 			t: 'r-results'
 			batch: Array<{
@@ -145,7 +150,6 @@ export type WriterInit = {
 export type FromWriter =
 	| { t: 'ready'; connMode: 'multi' | 'baton' | 'single' }
 	| { t: 'status'; status: SyncStatus }
-	| { t: 'commit'; notice: CommitNotice }
 	| { t: 'error'; error: string }
 
 /**
@@ -175,7 +179,7 @@ export const visChannel = (dbName: string) => `ldb:vis:${dbName}`
 /** BroadcastChannel relaying SyncStatus from the leader tab to all tabs. */
 export const statusChannel = (dbName: string) => `ldb:status:${dbName}`
 
-/** djb2-xor - fast, stable, good enough for query keys and result hashes. */
+/** djb2-xor - fast and stable, for routing and key-order hashes. */
 export function hashString(s: string): number {
 	let h = 5381
 	for (let i = 0; i < s.length; i++) h = ((h << 5) + h) ^ s.charCodeAt(i)
@@ -183,26 +187,37 @@ export function hashString(s: string): number {
 }
 
 /**
- * Same hash over UTF-8 bytes - the result read path never materializes a
- * JS string, so change detection runs directly on the bytes. Values are
- * only ever compared against previous hashes of the SAME query, so the
- * fact that this and hashString disagree for non-ASCII input is
- * irrelevant (and no query mixes the two paths).
+ * murmur3 over UTF-8 bytes: the result read path never materializes a JS
+ * string, so change detection runs directly on the bytes. A collision means
+ * a changed result is not delivered, so every input bit has to reach every
+ * output bit: with a cheap mix like hashString's, the same edit in two rows
+ * can cancel out. Only ever compared with hashes of the SAME query.
  *
- * Mixes 4 bytes per round (word composed manually, so the value is
- * independent of the buffer's alignment - the same result bytes at a
- * different wasm heap offset MUST hash identically).
+ * Words are composed manually, so the value is independent of the buffer's
+ * alignment - the same result bytes at a different wasm heap offset MUST
+ * hash identically.
  */
 export function hashBytes(b: Uint8Array): number {
-	let h = 5381
+	let h = 0
 	const n = b.length
 	let i = 0
 	for (const n4 = n - 3; i < n4; i += 4) {
-		const w = b[i]! | (b[i + 1]! << 8) | (b[i + 2]! << 16) | (b[i + 3]! << 24)
-		h = ((h << 5) + h) ^ w
+		let w = b[i]! | (b[i + 1]! << 8) | (b[i + 2]! << 16) | (b[i + 3]! << 24)
+		w = Math.imul(w, 0xcc9e2d51)
+		w = (w << 15) | (w >>> 17)
+		h ^= Math.imul(w, 0x1b873593)
+		h = (h << 13) | (h >>> 19)
+		h = (Math.imul(h, 5) + 0xe6546b64) | 0
 	}
-	for (; i < n; i++) h = ((h << 5) + h) ^ b[i]!
-	return h >>> 0
+	let t = 0
+	for (let shift = 0; i < n; i++, shift += 8) t |= b[i]! << shift
+	t = Math.imul(t, 0xcc9e2d51)
+	t = (t << 15) | (t >>> 17)
+	h ^= Math.imul(t, 0x1b873593)
+	h ^= n
+	h = Math.imul(h ^ (h >>> 16), 0x85ebca6b)
+	h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35)
+	return (h ^ (h >>> 16)) >>> 0
 }
 
 export function queryKey(

@@ -172,6 +172,21 @@ assert.equal(
 // ASCII parse must defer to toLowerCase() for any non-ASCII input.
 assert.equal(trigramSimilarity('Kelvin', 'kelvin'), 1, 'KELVIN SIGN folds to k')
 assert.equal(trigramSimilarity('NEON', 'neon'), 1, 'ASCII uppercase folds inline')
+// Letters of any script are word characters, as in pg_trgm.
+assert.equal(trigramSimilarity('Привет', 'привет'), 1, 'Cyrillic, case folded')
+assert.equal(searchSimilarity('東京', '東京 事変'), 1, 'CJK word')
+assert.ok(searchSimilarity('кино', 'Молчат Дома') < 0.3, 'unrelated Cyrillic stays out')
+{
+	// {'  b',' bj','rk '} shared of 9 (bjo jor ork / bjö jör örk differ)
+	const v = trigramSimilarity('bjork', 'Björk')
+	assert.ok(Math.abs(v - 3 / 9) < 1e-6, `one accent, one word: ${v}`)
+}
+assert.equal(
+	trigramSimilarity('neon \u2013 dreams', 'neon dreams'),
+	1,
+	'other symbols separate words'
+)
+assert.equal(trigramSimilarity('🎧🎧', '🎧🎧'), 0, 'emoji are not words')
 // Repeated trigrams inside one word count once (set semantics).
 assert.equal(trigramSimilarity('aaaa', 'aa'), trigramSimilarity('aa', 'aaaa'))
 assert.equal(searchSimilarity('aaaa', 'aaaa aaaa'), 1)

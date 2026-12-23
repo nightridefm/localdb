@@ -23,7 +23,10 @@ export type TransportDb = {
 }
 
 export type TransportContext = {
-	/** Runs fn with exclusive write access (write fence + connection handle). */
+	/**
+	 * Runs fn with exclusive write access (write fence + connection handle).
+	 * A transaction fn leaves open is rolled back.
+	 */
 	run<T>(fn: (db: TransportDb) => T): Promise<T>
 	/** A transaction the transport applied has committed. */
 	committed(tables: string[], rows: number): void
@@ -34,7 +37,11 @@ export type TransportContext = {
 export type SyncTransport = {
 	start(): void
 	stop(): void
-	/** Payload from LocalDb.syncCommand (e.g. a new subscription set). */
+	/**
+	 * Payload from LocalDb.syncCommand (e.g. a new subscription set). A
+	 * command states what to sync from now on, replacing the one before: a
+	 * transport that starts later gets the last one again, after start().
+	 */
 	command?(payload: unknown): void
 }
 

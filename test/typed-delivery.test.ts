@@ -104,5 +104,20 @@ assert.deepEqual(queryRows(`SELECT json_array(1, 'x') AS v__json, id FROM artist
 	{ v: [1, 'x'], id: 'a1' },
 ])
 
+// ── repeated column names: each reads its own column, the last one wins ─
+insert('playlist', { id: 'p3', name: 'Third', is_active: 1 })
+assert.deepEqual(
+	queryRows(
+		`SELECT p.id, a.id, p.name, a.name FROM playlist p JOIN artist a ON a.id='a1' WHERE p.id='p3'`
+	),
+	[{ id: 'a1', name: 'Overboard' }]
+)
+assert.deepEqual(queryRows(`SELECT id FROM playlist WHERE id='p3' -- note`), [{ id: 'p3' }])
+assert.deepEqual(
+	queryRows(`WITH x AS (SELECT id FROM playlist) SELECT id FROM x ORDER BY id DESC LIMIT 1`),
+	[{ id: 'p3' }],
+	'a query with its own CTE'
+)
+
 db.close()
 console.log('typed-delivery.test.ts: all assertions passed')

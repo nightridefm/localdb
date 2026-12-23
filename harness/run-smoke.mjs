@@ -22,7 +22,8 @@
 // 'multi' and 'baton' also run a multi-tab scenario (runTabs): only the
 // leader's writer loads SQLite, failover, tabs booting at once, and a leader
 // that never answers. Every tier runs two schema versions side by side
-// (runVersions), and iframes on the top page's pool (runPanes).
+// (runVersions), recovers from a writer that died mid-commit (runCrash), and
+// serves iframes from the top page's pool (runPanes).
 //
 // Usage: node harness/run-smoke.mjs [multi baton single]   (default: all)
 // Env:   CHROME_BIN (browser binary), SMOKE_PORT, SMOKE_CDP_PORT
@@ -383,6 +384,57 @@ async function runTabs(mode) {
 }
 
 /**
+ * A writer that died mid-commit leaves its marker set. Whoever writes next
+ * starts the file over: a tab that was open all along (its readers cached
+ * pages of the old file) and a tab opened later. A new tab's upstream has
+ * the 50 seed rows only, so 51 is the old file and 50 a fresh sync.
+ */
+async function runCrash(mode) {
+	const { open, closeAll } = tabOpener(mode)
+	const die = async (tab) => {
+		await tab.resolve(`(async () => {
+			const dir = await navigator.storage.getDirectory()
+			const f = await dir.getFileHandle('crash-${mode}.db@v1-dirty')
+			const w = await f.createWritable()
+			await w.write(new Uint8Array([1]))
+			await w.close()
+			return 1
+		})()`)
+		await tab.close()
+	}
+	const count = (tab) =>
+		tab.resolve(`window.__db.query('SELECT count(*) AS n FROM upload').then((r) => r[0].n)`)
+	try {
+		const a = await open('a', 'crash')
+		await a.sees('count=50', 'count', 50)
+		await a.evaluate(`window.__upstream('insert')`)
+		await a.sees('count=51', 'count', 51)
+		let last = a
+		if (mode !== 'single') {
+			last = await open('b', 'crash')
+			await last.sees('the old file', 'count', 51)
+			await die(a)
+			await last.sees('a fresh sync in the surviving tab', 'count', 50)
+			await last.evaluate(`window.__upstream('insert')`)
+			await waitFor(async () => (await count(last)) === 51, 'sync goes on', STEP_TIMEOUT_MS)
+		}
+		await die(last)
+		const c = await open('c', 'crash')
+		await c.sees('sync live', 'status', 'live')
+		if ((await count(c)) !== 50) throw new Error('a new tab kept the broken file')
+		// No marker: the same file is kept.
+		await c.evaluate(`window.__upstream('insert')`)
+		await c.sees('count=51', 'count', 51)
+		await c.close()
+		const d = await open('d', 'crash')
+		await d.sees('sync live', 'status', 'live')
+		if ((await count(d)) !== 51) throw new Error('a sound file was started over')
+	} finally {
+		await closeAll()
+	}
+}
+
+/**
  * Two app versions side by side (a deploy): each has its own file, so
  * neither sees the other, and a file goes once no tab uses its version.
  */
@@ -390,10 +442,10 @@ async function runVersions(mode) {
 	const { open, closeAll } = tabOpener(mode)
 	const base = `ver-${mode}.db`
 	const listFiles = `(async () => {
-		const names = []
+		const names = new Set()
 		for await (const n of (await navigator.storage.getDirectory()).keys())
-			if (n.includes('${base}')) names.push(n.replace('.ldb-', ''))
-		return names.sort().join()
+			if (n.includes('${base}')) names.add(n.replace('.ldb-', '').replace('-dirty', ''))
+		return [...names].sort().join()
 	})()`
 	const files = (tab, want) =>
 		waitFor(async () => (await tab.resolve(listFiles)) === want, `files: ${want}`, STEP_TIMEOUT_MS)
@@ -413,7 +465,15 @@ async function runVersions(mode) {
 		await old.evaluate(`window.__upstream('insert')`)
 		await old.sees('old version keeps syncing', 'count', 51)
 		await next.sees('new version keeps syncing', 'count', 51)
-		if (await old.has('count', 0)) throw new Error('the old version saw an emptied table')
+		// 0 is right until the first sync lands, never after it.
+		const counts = JSON.parse(
+			await old.evaluate(
+				`JSON.stringify(window.__events.filter((e) => e[0] === 'count').map((e) => e[2]))`
+			)
+		)
+		if (counts.includes(0, counts.indexOf(50))) {
+			throw new Error('the old version saw an emptied table')
+		}
 
 		// The old tab goes first, then the next leader deletes its file.
 		await old.close()
@@ -574,6 +634,7 @@ try {
 			// 'single' holds the file exclusively: no second tab on one version.
 			...(mode === 'single' ? [] : [{ name: 'tabs', run: runTabs }]),
 			{ name: 'versions', run: runVersions },
+			{ name: 'crash', run: runCrash },
 			{ name: 'panes', run: runPanes },
 		]
 		for (const sc of MULTI_TAB) {

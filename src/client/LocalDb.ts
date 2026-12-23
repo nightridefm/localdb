@@ -37,6 +37,7 @@ import type {
 } from '../types.ts'
 
 import {
+	DEFAULT_GC_MS,
 	clientLockName,
 	dbFileName,
 	hashString,
@@ -102,6 +103,20 @@ type Subscription = {
 
 const decoder = new TextDecoder()
 
+/**
+ * Call an app's listener. If it throws, the error surfaces as uncaught, and
+ * the other listeners and this client's own bookkeeping still run.
+ */
+function notify<T>(listener: (value: T) => void, value: T): void {
+	try {
+		listener(value)
+	} catch (err) {
+		queueMicrotask(() => {
+			throw err
+		})
+	}
+}
+
 /** Off by default; see LocalDbConfig.parkHiddenAfterMs for why. */
 const DEFAULT_PARK_HIDDEN_MS = 0
 
@@ -125,6 +140,12 @@ export class LocalDb {
 	private queryReader = new Map<number, number>()
 	private connMode: 'multi' | 'baton' | 'single' | null = null
 	private subs = new Map<QueryKey, Subscription>()
+	/**
+	 * Unsubscribed queries whose snapshot is kept for gcTimeMs: a remount
+	 * shows it at once while the reader computes a fresh result. Nothing runs
+	 * for them meanwhile.
+	 */
+	private idle = new Map<QueryKey, { sub: Subscription; timer: ReturnType<typeof setTimeout> }>()
 	/** Reader index a subscription is pinned to (table affinity). */
 	private subReader = new Map<QueryKey, number>()
 	private statusListeners = new Set<(s: SyncStatus) => void>()
@@ -235,10 +256,16 @@ export class LocalDb {
 	private startWorkers(workers: LocalWorkers): void {
 		const { config } = this
 		const writer = (this.writer = workers.writer)
-		// A writer worker that dies before posting anything (wasm load
+		// A writer worker that dies before reporting its mode (wasm load
 		// failure, CSP, OOM) would otherwise leave the app on an infinite
-		// spinner - surface it as the terminal unsupported status.
+		// spinner - surface it as the terminal unsupported status. Later on
+		// this is an uncaught exception (a transport's timer, say) in a worker
+		// that still runs, and reads do not depend on it.
 		writer.onerror = (e: ErrorEvent) => {
+			if (this.connMode) {
+				console.error('[localdb writer] uncaught:', e.message)
+				return
+			}
 			this.emitStatus({
 				state: 'unsupported',
 				reason: 'worker-failed',
@@ -265,10 +292,8 @@ export class LocalDb {
 				this.emitStatus(m.status)
 			} else if (m.t === 'error') {
 				console.error('[localdb writer]', m.error)
-			} else if (m.t !== 'commit') {
+			} else {
 				// single mode: reader-family messages arrive on the writer port.
-				// ('commit' notices are informational; hooks re-render off
-				// r-results, not commits.)
 				this.onReaderMessage(m)
 			}
 		}
@@ -337,6 +362,7 @@ export class LocalDb {
 			w.onmessage = (e: MessageEvent<FromReader>) => {
 				if (gen !== this.poolGeneration) return
 				if (e.data.t === 'r-ready') this.onReaderReady()
+				else if (e.data.t === 'r-failed') this.onReaderFailure(gen, e.data.error)
 				else this.onReaderMessage(e.data)
 			}
 			w.onerror = (e: ErrorEvent) => {
@@ -621,7 +647,7 @@ export class LocalDb {
 		if (this.destroyed) return
 		this.lastStatus = status
 		this.toClients({ t: 'status', status })
-		for (const l of this.statusListeners) l(status)
+		for (const l of this.statusListeners) notify(l, status)
 		if (status.state === 'unsupported') this.onTerminal(status)
 	}
 
@@ -714,7 +740,7 @@ export class LocalDb {
 				p.resolve(m.report)
 			}
 		} else if (m.t === 'r-advice') {
-			for (const l of this.adviceListeners) l({ key: m.key, sql: m.sql, notes: m.notes })
+			for (const l of this.adviceListeners) notify(l, { key: m.key, sql: m.sql, notes: m.notes })
 		} else if (m.t === 'r-query-results') {
 			for (const res of m.results) {
 				const ri = this.queryReader.get(res.id)
@@ -760,7 +786,7 @@ export class LocalDb {
 			for (const sub of subs) {
 				const snap = sub.snapshot
 				if (!snap) continue
-				for (const l of sub.listeners) l(snap)
+				for (const l of sub.listeners) notify(l, snap)
 			}
 		}, 0)
 	}
@@ -771,6 +797,8 @@ export class LocalDb {
 	 * instead of N copies); one-shot batches go to the least-loaded reader.
 	 */
 	private routeReaderMsg(m: ToReader): void {
+		// No pool will ever come back, and whoever waits was told so already.
+		if (this.terminalError || this.destroyed) return
 		if (!this.topologyReady) {
 			this.outbox.push(m)
 			return
@@ -916,7 +944,9 @@ export class LocalDb {
 
 	/**
 	 * Reactive subscription. The callback fires with the current snapshot as
-	 * soon as it exists, then on every CHANGED result (worker-side hash
+	 * soon as it exists (right away for a query unsubscribed less than
+	 * gcTimeMs ago: its last snapshot, until the fresh one lands), then on
+	 * every CHANGED result (worker-side hash
 	 * dedupe), debounced to the scheduler tick. Identical (sql, params)
 	 * subscriptions share one registry entry and one execution.
 	 */
@@ -928,9 +958,22 @@ export class LocalDb {
 		this.recordQuery(spec.sql, spec.params)
 		let sub = this.subs.get(key)
 		if (!sub) {
-			sub = { key, spec, listeners: new Set(), snapshot: null, deltaCache: null, deltaOrder: null }
+			const kept = this.idle.get(key)
+			if (kept) {
+				clearTimeout(kept.timer)
+				this.idle.delete(key)
+			}
+			sub = {
+				key,
+				spec,
+				listeners: new Set(),
+				snapshot: kept?.sub.snapshot ?? null,
+				deltaCache: kept?.sub.deltaCache ?? null,
+				deltaOrder: kept?.sub.deltaOrder ?? null,
+			}
 			this.subs.set(key, sub)
 			if (this.terminalError) this.deliverError(sub, this.terminalError.message)
+			else if (this.destroyed) this.deliverError(sub, 'LocalDb destroyed')
 			else this.routeReaderMsg({ t: 'subscribe', key, spec })
 		}
 		sub.listeners.add(listener as Listener)
@@ -943,12 +986,21 @@ export class LocalDb {
 			if (sub.listeners.size === 0 && this.subs.get(key) === sub) {
 				this.subs.delete(key)
 				this.pendingDeliveries.delete(sub)
+				this.keepIdle(sub)
 				this.routeReaderMsg({ t: 'unsubscribe', key })
 			}
 		}
 	}
 
-	/** Snapshot for a key if a live subscription already has one (hook fast path). */
+	private keepIdle(sub: Subscription): void {
+		const keepMs = sub.spec.gcTimeMs ?? DEFAULT_GC_MS
+		// An error is worth a fresh try, not a replay.
+		if (keepMs <= 0 || !sub.snapshot || sub.snapshot.error !== undefined || this.destroyed) return
+		const timer = setTimeout(() => this.idle.delete(sub.key), keepMs)
+		this.idle.set(sub.key, { sub, timer })
+	}
+
+	/** Last snapshot of a query that is live, or was within gcTimeMs (hook fast path). */
 	peek<Row = unknown>(spec: QuerySpec): QueryResult<Row> | null {
 		return this.peekKey<Row>(queryKey(spec.sql, spec.params, spec))
 	}
@@ -960,7 +1012,8 @@ export class LocalDb {
 	 * ~0.67us per call, ~2ms per update with 1000 hooks mounted.
 	 */
 	peekKey<Row = unknown>(key: QueryKey): QueryResult<Row> | null {
-		return (this.subs.get(key)?.snapshot as QueryResult<Row>) ?? null
+		const sub = this.subs.get(key) ?? this.idle.get(key)?.sub
+		return (sub?.snapshot as QueryResult<Row>) ?? null
 	}
 
 	/**
@@ -1048,7 +1101,9 @@ export class LocalDb {
 
 	/**
 	 * Sends a command to the active sync transport (LocalDbConfig.sync), e.g.
-	 * `{ want: [...] }` to change what localsync syncs.
+	 * `{ want: [...] }` to change what localsync syncs. The transport may run
+	 * in another tab, and the last command is given to every transport that
+	 * starts later (after boot, a pause or a failover).
 	 */
 	syncCommand(payload: unknown): void {
 		this.toWriter({ t: 'sync-command', payload })
@@ -1075,6 +1130,8 @@ export class LocalDb {
 		// Settle every outstanding promise - nothing can answer them now.
 		this.repool(new Error('LocalDb destroyed'), 'never')
 		this.subs.clear()
+		for (const { timer } of this.idle.values()) clearTimeout(timer)
+		this.idle.clear()
 		this.pendingDeliveries.clear()
 		this.statusListeners.clear()
 		this.adviceListeners.clear()

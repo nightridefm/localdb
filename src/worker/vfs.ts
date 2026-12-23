@@ -213,6 +213,64 @@ export function flushPreopened(path: string): void {
 	if (f && !f.readonly) f.handle?.flush()
 }
 
+/** Empty a preopened file: a zero-length file is a valid empty database. */
+export function truncatePreopened(path: string): void {
+	const f = preopened.get(path)
+	if (!f?.handle) throw new Error(`localdb: cannot empty ${path}: no open handle`)
+	f.handle.truncate(0)
+	f.handle.flush()
+}
+
+/**
+ * The write marker: a one-byte file beside the database, set for as long as
+ * a write window is open. The journal lives in memory, so a worker that dies
+ * mid-commit leaves a half-written file that nothing can roll back and that
+ * may still open normally. Windows hold the exclusive fence, so whoever
+ * opens one and finds the marker set knows the last writer died in its own.
+ */
+export type WriteMarker = {
+	isSet: () => boolean
+	set: () => void
+	clear: () => void
+	close: () => void
+}
+
+const MARKER_SUFFIX = '-dirty'
+
+/** Call under the exclusive fence, and close before releasing it. */
+export async function openWriteMarker(dbName: string, mode: HandleMode): Promise<WriteMarker> {
+	const h = await syncAccessHandle(await resolveFileHandle(dbName + MARKER_SUFFIX, true), mode)
+	const byte = new Uint8Array(1)
+	const write = (v: number) => {
+		byte[0] = v
+		h.write(byte, { at: 0 })
+	}
+	return {
+		isSet: () => {
+			byte[0] = 0
+			h.read(byte, { at: 0 })
+			return byte[0] === 1
+		},
+		// On disk before the first page is, or a power cut could keep the pages
+		// and lose the marker. Clearing needs no flush (half the marker's
+		// cost): losing that only costs a resync.
+		set: () => {
+			write(1)
+			h.flush()
+		},
+		clear: () => write(0),
+		close: () => h.close(),
+	}
+}
+
+async function removeWriteMarker(dbName: string): Promise<void> {
+	const segs = (dbName + MARKER_SUFFIX).split('/').filter(Boolean)
+	const leaf = segs.pop()!
+	let dir = await navigator.storage.getDirectory()
+	for (const s of segs) dir = await dir.getDirectoryHandle(s)
+	await dir.removeEntry(leaf)
+}
+
 /**
  * Register the VFS in this worker (idempotent). Call after the first
  * preopenFile so opening a DB via `new oo1.DB(path, flags, OPFS_MODES_VFS)`
@@ -376,8 +434,10 @@ export async function deleteOtherVersions(baseName: string, ownFile: string): Pr
 				try {
 					await dir.removeEntry(name, { recursive: true })
 					console.info(`[localdb] ${file}: deleted (unused schema version)`)
+					await removeWriteMarker(file)
 				} catch {
-					// A handle is still open somewhere; the next leader retries.
+					// A handle is still open somewhere (the next leader retries), or
+					// the file never had a marker.
 				}
 			})
 		}

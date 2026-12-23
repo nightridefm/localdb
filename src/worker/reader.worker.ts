@@ -86,6 +86,7 @@ onmessage = async (ev: MessageEvent<ToReader>) => {
 			await svc!.receive(m)
 		}
 	} catch (err) {
-		post({ t: 'r-error', error: String(err) })
+		// Without a connection every query would wait forever.
+		post({ t: m.t === 'r-init' ? 'r-failed' : 'r-error', error: String(err) })
 	}
 }

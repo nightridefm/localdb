@@ -15,6 +15,7 @@ import type { FromReader, ToReader } from '../src/protocol.ts'
 import type { LocalDbConfig, ModelMeta } from '../src/types.ts'
 
 import { LocalDb } from '../src/client/LocalDb.ts'
+import { queryKey } from '../src/protocol.ts'
 
 class FakeWorker {
 	onmessage: ((e: MessageEvent<FromReader>) => void) | null = null
@@ -325,6 +326,52 @@ console.log('single mode: cross-db fails closed, single-db unaffected ok')
 }
 console.log('unsubscribe: idempotent across re-subscribe ok')
 
+// ── remount: the last snapshot shows at once ────────────────────────────
+{
+	const h = harness({ readers: 1 })
+	const mount = (gcTimeMs?: number) => {
+		const spec = { sql: plainSql('link'), ...(gcTimeMs === undefined ? {} : { gcTimeMs }) }
+		const got: unknown[] = []
+		return { spec, got, stop: h.db.subscribe(spec, (r) => got.push(r.error ?? r.rows)) }
+	}
+	const key = queryKey(plainSql('link'))
+	const result = (rows: unknown[]) =>
+		h.readers[0]!.deliver({
+			t: 'r-results',
+			batch: [
+				{ key, version: 1, commitSeq: 1, bytes: new TextEncoder().encode(JSON.stringify(rows)) },
+			],
+		})
+	const a = mount()
+	result([1])
+	a.stop()
+	assert.deepEqual(h.db.peek(a.spec)?.rows, [1], 'peek (the hook) sees it before subscribing')
+	result([99]) // in flight when the query was unsubscribed
+	const b = mount()
+	assert.deepEqual(b.got, [[1]], 'synchronously')
+	result([2])
+	await tick()
+	assert.deepEqual(b.got.at(-1), [2], 'the fresh result replaces it')
+	const sent = h.readers[0]!.sent.map((m) => m.t).filter((t) => t.endsWith('subscribe'))
+	assert.deepEqual(sent, ['subscribe', 'unsubscribe', 'subscribe'], 'nothing runs in between')
+
+	h.readers[0]!.deliver({ t: 'r-error', key, error: 'bad' })
+	b.stop()
+	assert.equal(h.db.peek(b.spec), null, 'an error is not kept')
+	const c = mount(0)
+	result([3])
+	c.stop()
+	assert.equal(h.db.peek(c.spec), null, 'gcTimeMs 0 keeps nothing')
+	const d = mount(30)
+	result([4])
+	d.stop()
+	assert.ok(h.db.peek(d.spec))
+	await new Promise((r) => setTimeout(r, 60))
+	assert.equal(h.db.peek(d.spec), null, 'dropped after gcTimeMs')
+	h.db.destroy()
+}
+console.log('remount snapshot ok')
+
 // ── repool: crash respawn, park/unpark, terminal ────────────────────────
 // The pool is rebuilt three ways; each must settle what the old pool owed
 // and leave the new one with exactly one registry entry per live key.
@@ -422,5 +469,91 @@ console.log('unsubscribe: idempotent across re-subscribe ok')
 	h.db.destroy()
 }
 console.log('repool: crash, park/unpark, terminal ok')
+
+// ── a reader that cannot open its database ──────────────────────────────
+{
+	const h = harness({ readers: 2 }, 'multi', false)
+	h.writer.deliver({ t: 'ready', connMode: 'multi' } as unknown as FromReader)
+	let state = ''
+	h.db.onSyncStatus((s) => (state = s.state))
+	const ready = h.db.ready().then(
+		() => 'ready',
+		() => 'rejected'
+	)
+	h.readers[0]!.deliver({ t: 'r-failed', error: 'SQLITE_CANTOPEN' })
+	assert.equal(h.readers.length, 4, 'the pool is replaced')
+	for (let i = 0; i < 3; i++) h.readers.at(-1)!.deliver({ t: 'r-failed', error: 'x' })
+	assert.equal(state, 'unsupported', 'and given up on when it keeps failing')
+	assert.equal(await ready, 'rejected', 'ready() settles')
+	h.db.destroy()
+}
+console.log('reader open failure ok')
+
+// ── subscriptions outlive the pool ──────────────────────────────────────
+{
+	const h = harness({ readers: 2 })
+	const stop = h.db.subscribe({ sql: plainSql('link') }, () => {})
+	h.writer.deliver({
+		t: 'status',
+		status: { state: 'unsupported', reason: 'worker-failed' },
+	} as unknown as FromReader)
+	stop() // a React unmount after the terminal screen
+	h.db.destroy()
+	let error: string | undefined
+	h.db.subscribe({ sql: plainSql('song') }, (r) => (error = r.error))()
+	const live = harness({ readers: 2 }).db
+	live.destroy()
+	live.subscribe({ sql: plainSql('song') }, (r) => (error = r.error))
+	await tick()
+	assert.match(error ?? '', /destroyed/, 'subscribing after destroy() reports an error')
+}
+console.log('subscribe and unsubscribe after the end ok')
+
+// ── an app's exceptions stay the app's ──────────────────────────────────
+{
+	const h = harness({ readers: 2 })
+	const uncaught: string[] = []
+	const onUncaught = (e: Error) => void uncaught.push(e.message)
+	process.on('uncaughtException', onUncaught)
+	let delivered = 0
+	h.db.subscribe({ sql: plainSql('link') }, () => {
+		throw new Error('listener bug')
+	})
+	h.db.subscribe({ sql: 'SELECT 2 FROM link' }, () => delivered++)
+	const keys = h.readers.flatMap((r) => r.sent).flatMap((m) => (m.t === 'subscribe' ? [m.key] : []))
+	h.readers[0]!.deliver({
+		t: 'r-results',
+		batch: keys.map((key) => ({
+			key,
+			version: 1,
+			commitSeq: 1,
+			bytes: new TextEncoder().encode('[]'),
+		})),
+	})
+	await tick()
+	assert.equal(delivered, 1, 'the other listener is served')
+
+	h.db.onSyncStatus(() => {
+		throw new Error('status bug')
+	})
+	// An uncaught exception in a booted writer: the worker still runs.
+	h.writer.onerror!({ message: 'timer bug' } as ErrorEvent)
+	const pending = h.db.query('SELECT 1').catch((e: Error) => e.message)
+	await tick()
+	assert.ok(
+		h.readers.some((r) => r.sent.some((m) => m.t === 'query')),
+		'reads go on'
+	)
+	h.writer.deliver({
+		t: 'status',
+		status: { state: 'unsupported', reason: 'worker-failed' },
+	} as unknown as FromReader)
+	assert.match(String(await pending), /unsupported/, 'a throwing status listener blocks nothing')
+	await tick()
+	assert.deepEqual(uncaught, ['listener bug', 'status bug'], 'and both errors surface')
+	process.off('uncaughtException', onUncaught)
+	h.db.destroy()
+}
+console.log('throwing listeners ok')
 
 console.log('routing.test.ts: all assertions passed')

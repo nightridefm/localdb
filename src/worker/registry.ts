@@ -6,14 +6,14 @@
 // re-runs due queries -> hash result bytes -> only changed results are
 // shipped, batched into ONE postMessage per tick.
 //
-// Zero-subscriber entries are never executed; they linger (with their last
-// result hash) for gcTimeMs after the last unsubscribe so a remount gets an
-// instant "unchanged" verdict, then drop out entirely.
+// Zero-subscriber entries are never executed; they linger for gcTimeMs after
+// the last unsubscribe, so a remount finds its dependencies indexed, then
+// drop out entirely.
 
 import type { FromReader, QueryKey } from '../protocol.ts'
 import type { QuerySpec } from '../types.ts'
 
-import { hashString } from '../protocol.ts'
+import { DEFAULT_GC_MS, hashString } from '../protocol.ts'
 
 const encoder = new TextEncoder()
 
@@ -32,7 +32,8 @@ export type RegistryEntry = {
 	subscribers: Set<Channel>
 	dirty: boolean
 	lastRunAt: number
-	lastHash: number
+	/** Hash of the last shipped result; null when nothing counts as shipped. */
+	lastHash: number | null
 	version: number
 	/** Set when the last subscriber leaves; entry is dropped once now > gcAt. */
 	gcAt: number | null
@@ -49,8 +50,6 @@ export type RunOutcome = {
 	/** UTF-8 result bytes; undefined when unchanged (not shipped). */
 	bytes?: Uint8Array
 }
-
-const DEFAULT_GC_MS = 30_000
 
 export class QueryRegistry {
 	private entries = new Map<QueryKey, RegistryEntry>()
@@ -74,7 +73,7 @@ export class QueryRegistry {
 			subscribers: new Set([channel]),
 			dirty: true, // ReadService.subscribe runs a tick right away
 			lastRunAt: -Infinity, // minIntervalMs never delays the first run
-			lastHash: 0,
+			lastHash: null,
 			version: 0,
 			gcAt: null,
 			rowHashes: spec.delta ? new Map() : null,
@@ -137,6 +136,22 @@ export class QueryRegistry {
 		return n
 	}
 
+	markAllDirty(): void {
+		for (const e of this.entries.values()) e.dirty = true
+	}
+
+	/**
+	 * Forget what was shipped, so the next run delivers a full result even
+	 * when its content matches the last one.
+	 */
+	resetShipState(e: RegistryEntry): void {
+		e.lastHash = null
+		if (e.rowHashes) {
+			e.rowHashes = new Map()
+			e.orderHash = 0
+		}
+	}
+
 	/**
 	 * Dirty entries with subscribers whose per-query interval has elapsed.
 	 * 'visible' priority lane first, so heavy background aggregates can
@@ -195,7 +210,7 @@ export class QueryRegistry {
 		now: number
 	): RunOutcome {
 		e.lastRunAt = now
-		if (hash === e.lastHash && e.version > 0) {
+		if (hash === e.lastHash) {
 			return { key: e.key, version: e.version, commitSeq }
 		}
 		if (json === null) {

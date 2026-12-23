@@ -32,6 +32,7 @@ import {
 	installOpfsModesVfs,
 	preopenFile,
 	releasePreopened,
+	truncatePreopened,
 } from './vfs.ts'
 
 // The sqlite-wasm JS API surface we touch. Kept intentionally narrow and
@@ -49,7 +50,9 @@ export type Sqlite3Stmt = {
 	bind: (values: unknown[]) => Sqlite3Stmt
 	step: () => boolean
 	stepReset: () => Sqlite3Stmt
-	reset: () => Sqlite3Stmt
+	reset: (alsoClearBinds?: boolean) => Sqlite3Stmt
+	clearBindings: () => Sqlite3Stmt
+	parameterCount: number
 	get: (i: number) => unknown
 	finalize: () => void
 	columnCount: number
@@ -96,10 +99,9 @@ const NO_HINTS: EmbedHints = { json: new Set(), bool: new Set() }
  * for SQL predicates, but consumers - and React `{x && <jsx>}` gates,
  * which literally render a 0 - expect booleans). Exported for tests.
  */
-export function embedExpr(n: string, hints: EmbedHints = NO_HINTS): string {
+export function embedExpr(n: string, ref: string, hints: EmbedHints = NO_HINTS): string {
 	const isJson = n.endsWith('__json')
 	const key = (isJson ? n.slice(0, -6) : n).replaceAll("'", "''")
-	const ref = `"${n.replaceAll('"', '""')}"`
 	if (isJson) return `'${key}', json(${ref})`
 	if (hints.json.has(n)) {
 		return `'${key}', CASE WHEN json_valid(${ref}) THEN json(${ref}) ELSE ${ref} END`
@@ -108,6 +110,20 @@ export function embedExpr(n: string, hints: EmbedHints = NO_HINTS): string {
 		return `'${key}', ${jsonBool(ref)}`
 	}
 	return `'${key}', ${ref}`
+}
+
+/**
+ * `sql` as a CTE `r` with columns c0, c1, ... Addressed by position because
+ * names can repeat (`SELECT t.*, u.*`): by name, both would read the first
+ * one. JSON.parse then keeps the last of two equal keys, as SQLite drivers
+ * do. The newline ends a trailing line comment in `sql`.
+ */
+function positional(sql: string, names: string[]): string {
+	return `WITH r(${names.map((_, i) => `c${i}`).join(', ')}) AS (${sql}\n)`
+}
+
+function rowObject(names: string[], hints: EmbedHints): string {
+	return `json_object(${names.map((n, i) => embedExpr(n, `c${i}`, hints)).join(', ')})`
 }
 
 /**
@@ -120,8 +136,7 @@ export function embedExpr(n: string, hints: EmbedHints = NO_HINTS): string {
  * json_group_array over zero rows is already '[]'. Exported for tests.
  */
 export function wrapJsonSql(sql: string, names: string[], hints: EmbedHints = NO_HINTS): string {
-	const cols = names.map((n) => embedExpr(n, hints)).join(', ')
-	return `SELECT json_group_array(json_object(${cols})) FROM (${sql})`
+	return `${positional(sql, names)} SELECT json_group_array(${rowObject(names, hints)}) FROM r`
 }
 
 /**
@@ -203,6 +218,8 @@ export type Engine = {
 	db: Sqlite3Db
 	/** Flush the underlying OPFS handle so other workers see this commit NOW. */
 	flush: () => void
+	/** Is a transaction open on this connection? */
+	inTransaction: () => boolean
 	/**
 	 * Run `sql` (a SELECT) and return the whole result as one JSON array,
 	 * as UTF-8 BYTES copied straight out of the wasm heap. No JS string is
@@ -392,6 +409,8 @@ export async function openEngine(opts: {
 	 * headers, and in baton mode acquires their access handles.
 	 */
 	attach?: readonly { alias: string; dbName: string }[]
+	/** Writer only, under the exclusive fence: start from an empty file. */
+	wipe?: boolean
 }): Promise<Engine> {
 	const s3 = await ensureModule()
 	const hints = embedHints(opts.models)
@@ -400,7 +419,7 @@ export async function openEngine(opts: {
 	const attachPaths = attach.map((a) => `/${a.dbName}`)
 	/** Main file first, then attached - the order acquire/release use. */
 	const allPaths = [path, ...attachPaths]
-	let db: Sqlite3Db
+	let db!: Sqlite3Db
 	/**
 	 * Files THIS call pre-opened, so a failure part-way through the open can
 	 * hand every handle back. A stranded access handle has no engine to
@@ -443,6 +462,8 @@ export async function openEngine(opts: {
 			if (await preopenFile(path, { mode: 'readwrite-unsafe', create: opts.role === 'writer' })) {
 				preopenedHere.push(path)
 			}
+			// Emptied, not deleted: other tabs' readers hold handles on it.
+			if (opts.wipe) truncatePreopened(path)
 			// create:true deliberately: the attached db has its own LocalDb and
 			// may not have booted yet. A zero-length OPFS file is a valid EMPTY
 			// SQLite database, so attaching it succeeds and the schema appears as
@@ -471,6 +492,7 @@ export async function openEngine(opts: {
 			) {
 				preopenedHere.push(path)
 			}
+			if (opts.wipe) truncatePreopened(path)
 			for (const ap of attachPaths) {
 				if (await preopenFile(ap, { mode: 'read-only', create: true, baton: true })) {
 					preopenedHere.push(ap)
@@ -496,11 +518,13 @@ export async function openEngine(opts: {
 				name: `ldb-${opts.dbName}`,
 				initialCapacity: 6,
 			})
+			if (opts.wipe) poolUtil.unlink(path)
 			db = new poolUtil.OpfsSAHPoolDb(path)
 		}
 
 		setupConnection(db)
 	} catch (err) {
+		db?.close()
 		for (const p of preopenedHere) closePreopened(p)
 		throw err
 	}
@@ -598,7 +622,8 @@ export async function openEngine(opts: {
 			return wasm.heap8u().slice(ptr, ptr + n)
 		} finally {
 			try {
-				stmt.reset()
+				// Bindings too: a later run with fewer params must not see these.
+				stmt.reset(true)
 			} catch {
 				// Statement wedged (e.g. schema changed underneath it) - evict so
 				// the next run re-prepares instead of dying on SQLITE_MISUSE.
@@ -630,7 +655,7 @@ export async function openEngine(opts: {
 			return { hash, bytes: view.slice() }
 		} finally {
 			try {
-				stmt.reset()
+				stmt.reset(true)
 			} catch {
 				evictStmt(sql, stmt)
 			}
@@ -654,20 +679,30 @@ export async function openEngine(opts: {
 		let stmt = cachedStmt(cacheKey)
 		if (!stmt) {
 			const names = columnNames(sql)
-			if (!names.includes(keyCol)) throw new Error(`delta key '${keyCol}' not in result columns`)
-			const cols = names.map((n) => embedExpr(n, hints)).join(', ')
+			const key = names.lastIndexOf(keyCol) // the one the row object keeps
+			if (key < 0) throw new Error(`delta key '${keyCol}' not in result columns`)
 			stmt = cacheStmt(
 				cacheKey,
 				db.prepare(
-					`SELECT CAST("${keyCol.replaceAll('"', '""')}" AS TEXT), json_object(${cols}) FROM (${sql})`
+					`${positional(sql, names)} SELECT CAST(c${key} AS TEXT), ${rowObject(names, hints)} FROM r`
 				)
 			)
 		}
 		const out: Array<[string, number, string | null]> = []
+		// The client holds one row per key, so a repeated key (a join that fans
+		// out, a NULL) gets a suffix: the rows stay apart.
+		const seen = new Set<string>()
+		let repeats: Map<string, number> | null = null
 		try {
 			if (params?.length) stmt.bind(params as unknown[])
 			while (stmt.step()) {
-				const key = String(stmt.get(0))
+				let key = String(stmt.get(0))
+				if (seen.has(key)) {
+					const n = (repeats ??= new Map()).get(key) ?? 1
+					repeats.set(key, n + 1)
+					key = `${key}\u0000${n}`
+				}
+				seen.add(key)
 				// json_object() output is TEXT; column_blob reads its UTF-8 bytes
 				// without conversion. Hash in place, decode to a JS string only
 				// when the caller doesn't already hold this content.
@@ -681,7 +716,7 @@ export async function openEngine(opts: {
 			return out
 		} finally {
 			try {
-				stmt.reset()
+				stmt.reset(true)
 			} catch {
 				evictStmt(cacheKey, stmt)
 			}
@@ -817,6 +852,7 @@ export async function openEngine(opts: {
 			return db
 		},
 		flush: opts.connMode !== 'single' ? () => flushPreopened(path) : () => {},
+		inTransaction: () => capi.sqlite3_get_autocommit(db.pointer) === 0,
 		baton: opts.connMode === 'baton',
 		// Every file's handle (main first, then attached) is acquired and
 		// released in the same window.
@@ -858,9 +894,12 @@ export async function openEngine(opts: {
 		approxRows,
 		reopen,
 		close: () => {
-			clearStmtCache()
-			db.close()
-			if (opts.connMode !== 'single') for (const p of allPaths) closePreopened(p)
+			try {
+				clearStmtCache()
+				db.close()
+			} finally {
+				if (opts.connMode !== 'single') for (const p of allPaths) closePreopened(p)
+			}
 		},
 	}
 }

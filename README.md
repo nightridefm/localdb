@@ -18,9 +18,11 @@ JSON bytes, and parses only when a result actually changed.
   tick reads one committed snapshot, and a read issued after a commit
   reflects it.
 - **Atomic sync.** The transport writes each transaction inside the
-  write fence, so readers never see half of one; it stores its sync
-  position in the same transaction, so a crash resumes from the last good
-  commit.
+  write fence, so readers never see half of one, and stores its sync
+  position in the same transaction, so sync resumes from the last commit.
+- **Crash-safe by resync.** A tab that dies in the middle of a commit
+  leaves a broken file; the next writer detects that and syncs the database
+  from scratch.
 - **Multi-tab.** One tab syncs, every tab reads the same OPFS file, and
   leadership fails over automatically.
 - **Fails loudly.** A failing query delivers an `error`; an environment
@@ -150,11 +152,11 @@ function Tracks({ artistId }: { artistId: string }) {
 | `new LocalDb(config, { writer, spawnReader })` | Boot the writer and the reader pool. |
 | `subscribe(spec, listener)` | Live query; returns an unsubscribe. Identical `(sql, params)` share one execution. |
 | `query(sql, params?)` | One-shot read; rejects on SQL error. |
-| `peek(spec)` | Current snapshot of a live query, or null. |
+| `peek(spec)` | Last snapshot of a query that is live or was within `gcTimeMs`, or null. |
 | `ready()` | Resolves when sync and the read topology are up; rejects on `unsupported`. |
 | `onSyncStatus(listener)` | `connecting`, `live`, `paused`, `error`, `failed`, `unsupported`. The current state is replayed to late listeners. |
 | `pauseSync()` / `resumeSync()` | Stop and restart this tab's sync; reads keep serving local data. |
-| `syncCommand(payload)` | Forward a command to the active sync transport. |
+| `syncCommand(payload)` | Send a command to the active sync transport, in whichever tab it runs. The last one is repeated to every transport that starts later. |
 | `analyze()` | Time, EXPLAIN and size every query recorded this session against the local data. |
 | `onAdvice(listener)` | Index-advisor findings (with `advise: true`). |
 | `getConnMode()` | `'multi' \| 'baton' \| 'single'`, or null before ready. |
@@ -165,6 +167,9 @@ A `QuerySpec` is `{ sql, params?, delta?, deltaKey?, priority?, minIntervalMs?, 
 and keeps unchanged row objects referentially identical, which suits large
 lists with small churn. A failing query delivers a result with `error`
 set and the last good `rows`; the next success clears it.
+A query subscribed again within `gcTimeMs` (default 30 s) shows its last
+snapshot at once, and the fresh result replaces it; `gcTimeMs: 0` starts
+from loading instead.
 
 ### Configuration
 
@@ -204,8 +209,9 @@ leader tab's writer calls its factory with a context and the config's
   mirrors are built when `live` first arrives, before the app sees it.
 
 `start()` and `stop()` follow leadership and pausing; `command(payload)`
-receives `LocalDb.syncCommand`. The transport writes values in their
-stored form (below).
+receives `LocalDb.syncCommand`: the last command replaces the ones before
+it, and a transport that starts later gets it after `start()`. The
+transport writes values in their stored form (below).
 
 ### Frames (several panes in one window)
 
@@ -272,7 +278,7 @@ window's writer, so they affect every pane.
   mirror: `t.rowid IN (SELECT rowid FROM track_fts WHERE title LIKE '%syn%')`.
   Commits to the base table invalidate mirror queries.
 - **Fuzzy search:** every connection has pg_trgm-compatible UDFs.
-  `similarity(a, b)` is exact pg_trgm parity; `word_similarity(query, text)`
+  `similarity(a, b)` follows pg_trgm, for letters of any script; `word_similarity(query, text)`
   scores the best word window, for ranking; `search_similarity(query, text)`
   requires every query word to match, for filters (adding a word only
   narrows the result).

@@ -44,8 +44,9 @@ export type QuerySpec = {
 	 */
 	minIntervalMs?: number
 	/**
-	 * Keep the registry entry (and its last result) warm for this long after
-	 * the last subscriber unsubscribes, so remounts get an instant snapshot.
+	 * Keep the last snapshot for this long after the last subscriber
+	 * unsubscribes. A remount shows it at once, and a fresh result replaces it
+	 * if the data changed meanwhile. 0 starts every mount from loading.
 	 * Default 30_000.
 	 */
 	gcTimeMs?: number
@@ -63,7 +64,10 @@ export type QuerySpec = {
 	 * Requires `deltaKey` to be a column of the result. Default off.
 	 */
 	delta?: boolean
-	/** Key column for delta mode. Default 'id'. */
+	/**
+	 * Key column for delta mode. Default 'id'. Should be unique in the result:
+	 * rows that share a key are told apart by their order.
+	 */
 	deltaKey?: string
 }
 
@@ -264,6 +268,8 @@ export type CommitNotice = {
 	tables: string[]
 	/** Rows applied (diagnostic). */
 	rows: number
+	/** The file was emptied and started over: readers reopen it. */
+	reset?: boolean
 }
 
 /** Sync progress surfaced to the app (initial hydration UI etc.). */

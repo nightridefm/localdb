@@ -31,7 +31,8 @@ Three kinds of thread, one job each:
 
 The local database is a disposable cache. Durability is Postgres's job, so
 the writer runs `synchronous=OFF` with an in-memory journal, and every
-recovery path is "start a fresh file and resync" (`schemaVersion` bump).
+recovery path is "start over and resync": a new file on a `schemaVersion`
+bump, the same file emptied after a crash (below).
 
 ## Connection modes
 
@@ -75,6 +76,31 @@ another tab's writer, for the writer's open), and in fence mode nothing
 repairs a poisoned pager. The writer loads the wasm module before taking
 the fence, so a booting tab does not stall the others for the download.
 
+## Crash recovery
+
+With the journal in memory, a worker that dies mid-commit (a closed tab, a
+crashed renderer) leaves a half-written file that nothing can roll back. It
+may fail to open, or open normally with a broken index. So every write
+window is bracketed by a **write marker**, a one-byte file beside the
+database (`<file>-dirty`): set and flushed before the first page is written,
+cleared after the last one is flushed. Windows hold the exclusive fence, so
+a marker found set at the start of one means the last writer died in its
+own. That window then empties the file, applies the schema, and sends a
+`reset` notice; a transport that was already running restarts and syncs from
+scratch.
+
+- The file is emptied, not deleted: other tabs' readers hold handles on it.
+  On `reset` they reopen their connection, because pages cached from the
+  broken file stay valid to SQLite if the change counters happen to match.
+- A file that reports corruption while the writer opens it is started over
+  too, marker or not: under the fence it cannot be a torn read.
+- Not a journal file: SQLite would roll it back on open and save the resync,
+  but SAHPool (`single`) answers every reserved-lock check with "locked", so
+  a leftover journal is never replayed there.
+- Measured in Chrome (tmpfs), tabs killed during back-to-back 4,000-row
+  commits: 9 of 120 files broken without the marker, 0 of 180 with it. It
+  costs one extra flush per window, about 1.2 ms on an NVMe disk.
+
 ## Write path: sync transports
 
 There is one sync write path. `LocalDbConfig.sync` names a transport
@@ -98,7 +124,11 @@ small:
   mirrors (below), so search works once the app sees it.
 - **`start()` / `stop()`** follow leadership, `pauseSync` and the
   visibility census; a stopped transport's late statuses are dropped.
-  `LocalDb.syncCommand(payload)` reaches `transport.command`.
+- **`command(payload)`** receives `LocalDb.syncCommand`. A command is state
+  ("sync this from now on"), not an event: a standby forwards it to the
+  leader over the status channel, every tab's writer remembers the last one,
+  and a transport that starts later (boot, resume, failover) gets it after
+  `start()`. If two tabs disagree, the last command wins.
 
 The transport writes values in their stored form: timestamps as ISO-8601
 UTC text (the one format local SQL compares against), booleans as 1/0,
@@ -106,8 +136,9 @@ JSON and scalar lists as JSON text. Model metadata only drives delivery.
 
 **FTS mirrors** (`fts`) are built when the transport first reports
 `live`: an external-content FTS5 table, its three sync triggers and one
-`rebuild`, so the initial load inserts without trigger maintenance. From
-then on the triggers keep the mirror current.
+`rebuild`, so the initial load inserts without trigger maintenance. A
+commit notice then re-runs searches that failed for lack of it, and the
+triggers keep the mirror current.
 
 ## Read path
 
@@ -117,8 +148,10 @@ then on the triggers keep the mirror current.
   FTS mirror tables map back to their base table. If extraction fails the
   query depends on everything, and the failure is not cached.
 - **One JSON string per result.** Every query is wrapped as
-  `SELECT json_group_array(json_object(...)) FROM (<sql>)`, so the result
-  crosses the wasm boundary once. `json_object` feeds `json_group_array`
+  `WITH r(c0, c1, ...) AS (<sql>) SELECT json_group_array(json_object(...))
+  FROM r`, so the result crosses the wasm boundary once. Columns go by
+  position, because names repeat in joins (`SELECT t.*, u.*`); the last of
+  two equal names wins, as in SQLite drivers. `json_object` feeds `json_group_array`
   directly: routing it through a subquery column drops the JSON subtype
   and forces a re-parse per row (measured 2x the wrapper cost on a
   20k-row result, byte-identical output).
@@ -134,8 +167,13 @@ then on the triggers keep the mirror current.
 - **Scheduling.** The reader tick is a leading-edge throttle at
   `maxUpdateHz` (default 10): a commit after an idle period runs at once,
   only sustained churn waits for the interval. Hidden tabs tick at 1 Hz.
-  `visible` queries run before `background` ones. Zero-subscriber entries
-  linger for `gcTimeMs` so a remount gets an instant snapshot.
+  `visible` queries run before `background` ones. Queries mounted together
+  share one read window: each one's dependencies are extracted right before
+  its first run.
+- **Remounts.** The client keeps an unsubscribed query's snapshot for
+  `gcTimeMs`. A remount shows it at once and gets a fresh full result;
+  nothing runs in between. 60 queries remounted at once show rows after
+  0.3 ms instead of 1.3 ms (headless Chrome).
 - **Routing.** Subscriptions are pinned to a reader by the first table in
   their SQL, so same-table queries share one warm page cache. One-shot
   queries issued in one microtask are batched, split across the

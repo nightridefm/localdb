@@ -25,9 +25,9 @@ const page = { post: () => {} }
 	assert.equal(out.bytes, undefined, 'unchanged run ships nothing')
 	assert.equal(out.version, 1)
 	assert.equal(e.dirty, false)
-	// raced reset: subscribe() zeroed lastHash after the engine already
+	// raced reset: subscribe() cleared lastHash after the engine already
 	// suppressed against the OLD hash -> must flag dirty, ship nothing
-	e.lastHash = 0
+	e.lastHash = null
 	out = reg.recordRun(e, h1, null, 3, 300)
 	assert.equal(out.bytes, undefined)
 	assert.equal(e.dirty, true, 'raced reset re-marks dirty')
